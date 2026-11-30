@@ -87,7 +87,24 @@ public class KafkaRaftClient implements AutoCloseable {
 
     private Timeout electionTimeout;
 
-    public KafkaRaftClient(
+    public static KafkaRaftClient forVoter(
+            ProcessParams processParams,
+            List<ProcessId> voterIds,
+            Path dataDir,
+            int electionTimeoutTicks
+    ) {
+        Objects.requireNonNull(dataDir, "dataDir is required for voter nodes");
+        return new KafkaRaftClient(processParams, voterIds, dataDir, electionTimeoutTicks);
+    }
+
+    public static KafkaRaftClient forObserver(
+            ProcessParams processParams,
+            List<ProcessId> controllerIds
+    ) {
+        return new KafkaRaftClient(processParams, controllerIds, null, 0);
+    }
+
+    private KafkaRaftClient(
             ProcessParams processParams,
             List<ProcessId> voterIds,
             Path dataDir,
@@ -104,7 +121,6 @@ public class KafkaRaftClient implements AutoCloseable {
         this.electionJitter = new Random(id.hashCode());
         log.add(new LogEntry(0, 0, new MetadataRecord.NoOpRecord()));
         if (voter) {
-            Objects.requireNonNull(dataDir, "dataDir is required for voter nodes");
             this.electionTimeout = newElectionTimeout();
         }
     }
@@ -192,7 +208,7 @@ public class KafkaRaftClient implements AutoCloseable {
         if (!voter || state != RaftState.LEADER || currentEpoch != expectedEpoch) {
             throw new IllegalStateException("Not leader for epoch " + expectedEpoch);
         }
-        return appendLogEntry(record, null);
+        return appendLogEntry(record);
     }
 
     /** Next offset that will be assigned to the next appended record (used as monotonic brokerEpoch). */
@@ -200,7 +216,7 @@ public class KafkaRaftClient implements AutoCloseable {
         return log.size();
     }
 
-    // ========== SYNCHRONOUS PERSISTENCE ==========
+    // region Persistence
 
     private void persistQuorumState() {
         if (!voter || metadataLog == null) {
@@ -236,13 +252,15 @@ public class KafkaRaftClient implements AutoCloseable {
         }
     }
 
-    // ========== PULL REPLICATION (OBSERVER MODE — BROKERS) ==========
+    // endregion
 
-    private void maybePullAsObserver() {
+    // region Pull Replication (Observer & Follower Voter)
+
+    private void maybePull(Runnable sendFetch, Runnable onTimeout) {
         if (fetchInFlight) {
             if (currentTick - fetchSentAtTick >= DEFAULT_FETCH_TIMEOUT_TICKS) {
                 fetchInFlight = false;
-                rotateObserverTarget(null);
+                onTimeout.run();
             } else {
                 return;
             }
@@ -252,6 +270,14 @@ public class KafkaRaftClient implements AutoCloseable {
             return;
         }
         ticksSinceLastFetch = 0;
+        sendFetch.run();
+    }
+
+    private void maybePullAsObserver() {
+        maybePull(this::sendObserverFetch, () -> rotateObserverTarget(null));
+    }
+
+    private void sendObserverFetch() {
         ProcessId target = currentLeader != null ? currentLeader : voterIds.get(voterCursor % voterIds.size());
         KRaftFetchRequest req = new KRaftFetchRequest(
                 id, currentEpoch, lastApplied + 1, lastAppliedEpoch, false
@@ -300,22 +326,8 @@ public class KafkaRaftClient implements AutoCloseable {
         }
     }
 
-    // ========== PULL REPLICATION (VOTER MODE — CONTROLLERS) ==========
-
     private void maybePullAsFollowerVoter() {
-        if (fetchInFlight) {
-            if (currentTick - fetchSentAtTick >= DEFAULT_FETCH_TIMEOUT_TICKS) {
-                fetchInFlight = false;
-            } else {
-                return;
-            }
-        }
-        ticksSinceLastFetch++;
-        if (ticksSinceLastFetch < DEFAULT_FETCH_INTERVAL_TICKS) {
-            return;
-        }
-        ticksSinceLastFetch = 0;
-        sendVoterFetchToLeader();
+        maybePull(this::sendVoterFetchToLeader, () -> {});
     }
 
     private void sendVoterFetchToLeader() {
@@ -441,7 +453,9 @@ public class KafkaRaftClient implements AutoCloseable {
         );
     }
 
-    // ========== BEGIN QUORUM EPOCH ==========
+    // endregion
+
+    // region Elections, BeginQuorumEpoch & State Transitions
 
     private void broadcastBeginQuorumEpoch() {
         BeginQuorumEpochRequest req = new BeginQuorumEpochRequest(currentEpoch, id);
@@ -598,18 +612,20 @@ public class KafkaRaftClient implements AutoCloseable {
         notifyLeaderChangeIfNeeded();
 
         // Raft §8 no-op entry in current epoch so prior-epoch entries can commit
-        appendLogEntry(new MetadataRecord.NoOpRecord(), null);
+        appendLogEntry(new MetadataRecord.NoOpRecord());
 
         electionTimeout.stop();
         ticksSinceBeginEpoch = 0;
         broadcastBeginQuorumEpoch();
     }
 
-    // ========== LOG APPEND, COMMIT & LISTENER DELIVERY ==========
+    // endregion
 
-    private int appendLogEntry(MetadataRecord record, String clientKey) {
+    // region Log Append, Commit & Listener Delivery
+
+    private int appendLogEntry(MetadataRecord record) {
         int newIndex = log.size();
-        LogEntry entry = new LogEntry(newIndex, currentEpoch, record, clientKey);
+        LogEntry entry = new LogEntry(newIndex, currentEpoch, record);
         log.add(entry);
         persistEntry(entry);
         updateCommitIndex();
@@ -667,7 +683,9 @@ public class KafkaRaftClient implements AutoCloseable {
         }
     }
 
-    // ========== HELPERS & INSPECTION ==========
+    // endregion
+
+    // region Helpers & Inspection
 
     private int getLastLogIndex() {
         return log.size() - 1;
@@ -740,4 +758,6 @@ public class KafkaRaftClient implements AutoCloseable {
     public LogEntry logEntry(int index) {
         return index < log.size() ? log.get(index) : null;
     }
+
+    // endregion
 }

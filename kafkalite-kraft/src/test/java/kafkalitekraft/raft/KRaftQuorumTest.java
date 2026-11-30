@@ -75,7 +75,7 @@ class KRaftQuorumTest {
             ProcessId firstLeaderId = firstLeader.id;
             int firstEpoch = firstLeader.currentEpoch();
 
-            // Crash the active controller (wipes volatile state, preserves durable WAL on SimulatedFileSystem)
+            // Crash the active controller (wipes volatile state, preserves quorum-state and metadata.log on disk)
             cluster.crashNode(firstLeaderId);
 
             // Remaining 2 controllers elect a new leader in a strictly higher epoch
@@ -95,7 +95,7 @@ class KRaftQuorumTest {
             assertTrue(secondLeader.currentEpoch() > firstEpoch,
                     "New controller epoch must be strictly greater than old epoch");
 
-            // Restart the crashed controller — it replays its WAL in onStart() and catches up via pull Fetch
+            // Restart the crashed controller — it recovers quorum-state + metadata.log in onStart() and catches up via Fetch
             cluster.restartNode(firstLeaderId);
             cluster.tickUntil(cluster::areAllNodesInitialized);
             cluster.tickUntil(() -> {

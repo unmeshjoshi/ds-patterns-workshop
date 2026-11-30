@@ -83,7 +83,7 @@ public class KRaftBrokerServer extends Replica implements RaftClientListener {
         this.controllerIds = List.copyOf(controllerIds);
         this.config = config;
         this.replicaManager = new ReplicaManager(config);
-        this.raftClient = new KafkaRaftClient(processParams, this.controllerIds, null, 0);
+        this.raftClient = KafkaRaftClient.forObserver(processParams, this.controllerIds);
         this.raftClient.register(this);
     }
 

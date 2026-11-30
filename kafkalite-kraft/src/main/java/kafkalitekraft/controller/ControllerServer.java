@@ -49,7 +49,7 @@ public class ControllerServer extends Replica {
             int brokerSessionTimeoutTicks
     ) {
         super(allClusterNodes, processParams);
-        this.raftClient = new KafkaRaftClient(processParams, voterIds, dataDir, electionTimeoutTicks);
+        this.raftClient = KafkaRaftClient.forVoter(processParams, voterIds, dataDir, electionTimeoutTicks);
         this.controller = new QuorumController(id, raftClient, brokerSessionTimeoutTicks);
         this.raftClient.register(controller);
     }
