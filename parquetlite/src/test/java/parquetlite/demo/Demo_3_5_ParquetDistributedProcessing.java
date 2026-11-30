@@ -5,6 +5,7 @@ import com.tickloom.testkit.Cluster;
 import objectstorelite.client.ObjectStoreClient;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.server.StorageNode;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -102,7 +103,7 @@ public class Demo_3_5_ParquetDistributedProcessing {
                 .useSimulatedNetwork()
                 .build((peerIds, params) -> {
                     int index = nodeIds.indexOf(params.id());
-                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, DATA_SHARDS, PARITY_SHARDS);
+                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                 })
                 .start();
 

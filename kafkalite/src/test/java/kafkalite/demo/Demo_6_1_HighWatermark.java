@@ -41,8 +41,17 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>{@link #withHighWatermark_readBlockedUntilReplicated()}: consumer read with HW returns empty until
  *       replication completes; after HW advances, data is durable across leader failure.</li>
  * </ul>
+ *
+ * <p>TRY IT: set {@code REPLICATE_BEFORE_CRASH} to true. The consumer does exactly the same unsafe
+ * thing — reads at LOG_END, below any commit guarantee — and this time the record survives, because
+ * the follower happened to catch up first. That is the honest shape of the anomaly: LOG_END is not
+ * a read that always loses data, it is a race you sometimes win. A guarantee you keep by luck is
+ * not a guarantee, which is what the High Watermark exists to replace.
  */
 class Demo_6_1_HighWatermark extends ZookeeperTestHarness {
+
+    /** TRY IT: set to true — the dirty read gets away with it, this time. */
+    static final boolean REPLICATE_BEFORE_CRASH = false;
 
     private static final ProcessId BROKER_1 = ProcessId.of("broker-1");
     private static final ProcessId BROKER_2 = ProcessId.of("broker-2");
@@ -110,8 +119,14 @@ class Demo_6_1_HighWatermark extends ZookeeperTestHarness {
             System.out.printf("  ⚠️ DIRTY READ: Consumer received uncommitted record: %s -> %s\n",
                     dirtyReadRecords.get(0).keyAsString(), dirtyReadRecords.get(0).valueAsString());
 
-            // Step 4: Leader (Broker 1) crashes before follower replicates
-            System.out.println("\n--- Step 4: Broker 1 crashes before Broker 2 replicates ---");
+            if (REPLICATE_BEFORE_CRASH) {
+                System.out.println("\n--- Step 3b: this time, replication happens to win the race ---");
+                cluster.tickUntil(() -> broker2.lastOffsetFor(ORDERS_0) == 1);
+                System.out.printf("  Broker 2 caught up first (LEO=%d)\n", broker2.lastOffsetFor(ORDERS_0));
+            }
+
+            // Step 4: Leader (Broker 1) crashes — before the follower replicates, unless you turned the knob
+            System.out.println("\n--- Step 4: Broker 1 crashes ---");
             broker1.close();
             System.out.println("  💥 Broker 1 halted unexpectedly (power loss / network isolation)!");
 
@@ -121,17 +136,33 @@ class Demo_6_1_HighWatermark extends ZookeeperTestHarness {
             System.out.printf("  Surviving Broker 2 log end offset: %d\n", broker2.lastOffsetFor(ORDERS_0));
             System.out.printf("  Records found at offset 1: %s\n", survivingRecords);
 
-            assertTrue(survivingRecords.isEmpty(),
-                    "Broker 2 never replicated the record! The data consumer saw has vanished!");
+            assertEquals(REPLICATE_BEFORE_CRASH ? 1 : 0, survivingRecords.size(),
+                    REPLICATE_BEFORE_CRASH
+                            ? "the follower won the race, so the dirty read turned out to be true"
+                            : "Broker 2 never replicated the record! The data consumer saw has vanished!");
 
-            System.out.println("""
+            if (REPLICATE_BEFORE_CRASH) {
+                System.out.println("""
 
-                    ── what failed ──
-                    The consumer read record 'order-100' using LOG_END isolation before replicas acknowledged it.
-                    When Broker 1 crashed, Broker 2 had LEO=0.
-                    The order processed by the consumer was completely lost from the cluster!
-                    This is why Kafka enforces the HIGH_WATERMARK isolation boundary.
-                    """);
+                        ── what happened ──
+                        The consumer read 'order-100' at LOG_END, with no commit guarantee behind it —
+                        and got away with it, because the follower replicated before the leader died.
+
+                        Nothing about the read was safer than last time. The same read, against the same
+                        code, lost the record when the crash landed a few ticks earlier. That is the
+                        whole problem: correctness that depends on timing is not correctness, and no
+                        amount of testing finds the run where the timing goes the other way.
+                        """);
+            } else {
+                System.out.println("""
+
+                        ── what failed ──
+                        The consumer read record 'order-100' using LOG_END isolation before replicas acknowledged it.
+                        When Broker 1 crashed, Broker 2 had LEO=0.
+                        The order processed by the consumer was completely lost from the cluster!
+                        This is why Kafka enforces the HIGH_WATERMARK isolation boundary.
+                        """);
+            }
         }
     }
 

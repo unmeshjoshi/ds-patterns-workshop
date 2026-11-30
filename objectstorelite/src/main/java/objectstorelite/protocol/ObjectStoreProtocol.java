@@ -30,4 +30,10 @@ public final class ObjectStoreProtocol {
     public static final MessageType LIST_KEYS_RESPONSE = MessageType.of("ListKeysResponse");
     public static final MessageType GET_META = MessageType.of("GetMeta");
     public static final MessageType GET_META_RESPONSE = MessageType.of("GetMetaResponse");
+
+    // Internal Distributed Locking (dsync) Operations
+    public static final MessageType LOCK = MessageType.of("Lock");
+    public static final MessageType LOCK_RESPONSE = MessageType.of("LockResponse");
+    public static final MessageType UNLOCK = MessageType.of("Unlock");
+    public static final MessageType UNLOCK_RESPONSE = MessageType.of("UnlockResponse");
 }

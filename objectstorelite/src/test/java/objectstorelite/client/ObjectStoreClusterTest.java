@@ -4,14 +4,13 @@ import com.tickloom.ProcessId;
 import com.tickloom.testkit.Cluster;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
-import objectstorelite.protocol.*;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.server.StorageNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -52,7 +51,7 @@ class ObjectStoreClusterTest {
                 .useSimulatedNetwork()
                 .build((peerIds, params) -> {
                     int index = nodeIds.indexOf(params.id());
-                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, DATA_SHARDS, PARITY_SHARDS);
+                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                 })
                 .start();
 
@@ -206,8 +205,8 @@ class ObjectStoreClusterTest {
         // Kill node-1 and node-4 (1 data, 1 parity)
         StorageNode node1 = cluster.getNode(nodeIds.get(1));
         StorageNode node4 = cluster.getNode(nodeIds.get(4));
-        node1.setOnline(false);
-        node4.setOnline(false);
+        node1.stop();
+        node4.stop();
 
         // Surviving nodes = 4 of 6 (exact K=4 quorum met)
         // Client connects to node-0 (coordinator), which queries peers and reconstructs via RS
@@ -236,9 +235,9 @@ class ObjectStoreClusterTest {
 
         // Kill 3 peer nodes (node-1, node-2, node-3)
         // node-0 survives, but only 3 nodes total survive (node-0, node-4, node-5 < K=4 quorum)
-        cluster.<StorageNode>getNode(nodeIds.get(1)).setOnline(false);
-        cluster.<StorageNode>getNode(nodeIds.get(2)).setOnline(false);
-        cluster.<StorageNode>getNode(nodeIds.get(3)).setOnline(false);
+        cluster.stopNode(nodeIds.get(1));
+        cluster.stopNode(nodeIds.get(2));
+        cluster.stopNode(nodeIds.get(3));
 
         // Surviving nodes = 3 of 6 (< K=4 quorum)
         var getFuture = client.getObject(key);
@@ -291,4 +290,80 @@ class ObjectStoreClusterTest {
         assertTrue(get3.getResult().success());
         assertArrayEquals(v2, get3.getResult().data());
     }
+
+    @Test
+    void testConcurrentPutObjectIfAbsentWithDsyncLock() {
+        String key = "commit-log/00000000000000000001.json";
+        byte[] writer1Data = "{\"writer\": 1}".getBytes(StandardCharsets.UTF_8);
+        byte[] writer2Data = "{\"writer\": 2}".getBytes(StandardCharsets.UTF_8);
+
+        // Both writers issue putObjectIfAbsent concurrently at the exact same tick
+        var put1 = client.putObjectIfAbsent(key, writer1Data);
+        var put2 = client.putObjectIfAbsent(key, writer2Data);
+
+        cluster.tickUntil(() -> put1.isCompleted() && put2.isCompleted());
+
+        // Exactly one must succeed, and the other must fail with PreconditionFailed
+        assertTrue(put1.getResult().success() ^ put2.getResult().success(),
+                "Exactly one concurrent put-if-absent must succeed");
+
+        byte[] expectedData = put1.getResult().success() ? writer1Data : writer2Data;
+        var failedResult = put1.getResult().success() ? put2.getResult() : put1.getResult();
+        assertTrue(failedResult.error().contains("PreconditionFailed") || failedResult.error().toLowerCase().contains("lock"),
+                "Loser must fail with precondition failure or lock conflict: " + failedResult.error());
+
+        // Verify the object store holds the winner's data
+        var get = client.getObject(key);
+        cluster.tickUntil(get::isCompleted);
+        assertTrue(get.getResult().success());
+        assertArrayEquals(expectedData, get.getResult().data());
+    }
+
+    @Test
+    void testDsyncLockExpiresAfterTicksWhenCoordinatorAbandons() {
+        String key = "commit-log/00000000000000000002.json";
+        byte[] data1 = "{\"abandoned\": true}".getBytes(StandardCharsets.UTF_8);
+        byte[] data2 = "{\"recovered\": true}".getBytes(StandardCharsets.UTF_8);
+
+        StorageNode node0 = cluster.getNode(nodeIds.get(0));
+        ErasureSet set = node0.mapper().setFor(key);
+
+        // 1. A coordinator acquires a lock with a short lease of 5 ticks and abandons it (no unlock sent)
+        String abandonedLockUid = "abandoned-coord-lock";
+        long shortLeaseTicks = 5;
+        var lockFuture = node0.acquireLock("default", key, abandonedLockUid, shortLeaseTicks, set);
+        cluster.tickUntil(lockFuture::isCompleted);
+        assertTrue(lockFuture.isCompleted() && !lockFuture.isFailed(), "Lock should be granted initially");
+
+        // Verify the lock is held across the erasure set nodes
+        assertTrue(node0.hasLock("default", key), "node-0 should have recorded the granted lock");
+
+        // 2. Another writer immediately attempts putObjectIfAbsent while the lock is unexpired: must fail
+        var putBlocked = client.putObjectIfAbsent(key, data1);
+        cluster.tickUntil(putBlocked::isCompleted);
+        assertFalse(putBlocked.getResult().success(), "Put-if-absent must fail while lock is active");
+        assertTrue(putBlocked.getResult().error().toLowerCase().contains("lock"),
+                "Failure reason should cite lock conflict: " + putBlocked.getResult().error());
+
+        // 3. Advance ticks past the lease duration without unlocking.
+        // StorageNode.onTick() purges expired locks when currentTick >= expiryTick.
+        for (int i = 0; i <= shortLeaseTicks + 2; i++) {
+            cluster.tick();
+        }
+
+        // Lock must now be expired on the nodes
+        assertFalse(node0.hasLock("default", key), "Lock should have expired on tick");
+
+        // 4. A new writer attempts putObjectIfAbsent: it should succeed because the abandoned lock expired
+        var putRecovered = client.putObjectIfAbsent(key, data2);
+        cluster.tickUntil(putRecovered::isCompleted);
+        assertTrue(putRecovered.getResult().success(), "Put-if-absent should succeed after lock expired");
+
+        // Verify the object is stored with data2
+        var get = client.getObject(key);
+        cluster.tickUntil(get::isCompleted);
+        assertTrue(get.getResult().success());
+        assertArrayEquals(data2, get.getResult().data());
+    }
 }
+

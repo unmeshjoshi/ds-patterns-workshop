@@ -3,13 +3,13 @@ package deltalite.demo;
 import com.tickloom.ProcessId;
 import com.tickloom.testkit.Cluster;
 import deltalite.DeltaTable;
-import deltalite.actions.Action;
 import deltalite.actions.AddFile;
 import deltalite.actions.RemoveFile;
 import deltalite.store.ObjectStoreStorage;
 import objectstorelite.client.ObjectStoreClient;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.server.StorageNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -78,7 +78,7 @@ public class Demo_6_6_TimeTravelQueries {
                 .useSimulatedNetwork()
                 .build((peerIds, params) -> {
                     int index = nodeIds.indexOf(params.id());
-                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, DATA_SHARDS, PARITY_SHARDS);
+                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                 })
                 .start()) {
 

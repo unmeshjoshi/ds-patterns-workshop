@@ -1,0 +1,7 @@
+// Pull-based KRaft (KIP-500) implementation of kafkalite, side by side with the ZooKeeper version.
+// Reuses kafkalite's data plane (Partition, Log, ReplicaManager, ReplicaAssigner, Produce/Fetch APIs)
+// while replacing ZooKeeper + ZkController with an embedded pull-based Raft metadata quorum on
+// tickloom's SimulatedFileSystem + WAL.
+dependencies {
+    implementation project(':kafkalite')
+}

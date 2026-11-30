@@ -6,6 +6,7 @@ import deltalite.store.ObjectStoreStorage;
 import objectstorelite.client.ObjectStoreClient;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.server.StorageNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -58,7 +59,7 @@ public class OptimisticConcurrencyObjectStoreTest {
                 .useSimulatedNetwork()
                 .build((peerIds, params) -> {
                     int index = nodeIds.indexOf(params.id());
-                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, DATA_SHARDS, PARITY_SHARDS);
+                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                 })
                 .start();
 

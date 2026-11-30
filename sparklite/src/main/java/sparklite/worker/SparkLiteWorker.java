@@ -57,10 +57,6 @@ public class SparkLiteWorker extends Process {
         this.cores = cores;
     }
 
-    @Override
-    protected TickCompletableFuture<?> onInit() {
-        return TickCompletableFuture.completed(null);
-    }
 
     /** Installs the clients tasks running here may use. See {@link ClientRegistry}. */
     public void attach(ClientRegistry clients) {

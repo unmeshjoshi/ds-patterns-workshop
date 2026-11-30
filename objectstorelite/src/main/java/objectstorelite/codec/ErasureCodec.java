@@ -4,6 +4,7 @@ import com.backblaze.erasure.ReedSolomon;
 import objectstorelite.model.Shard;
 import objectstorelite.model.ShardFile;
 import objectstorelite.model.ShardMetadata;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.model.VersionEntry;
 
 import java.io.BufferedInputStream;
@@ -60,6 +61,21 @@ public final class ErasureCodec {
         ReedSolomon reedSolomon = ReedSolomon.create(dataShards, parityShards);
         reedSolomon.encodeParity(shards, 0, shardSize);
         return shards;
+    }
+
+    /**
+     * Encodes in-memory byte array using the specified shard topology.
+     */
+    public static byte[][] encode(byte[] data, ShardTopology topology) {
+        return encode(data, topology.dataShards(), topology.parityShards());
+    }
+
+    /**
+     * Decodes in-memory shards into the original byte array using the specified shard topology.
+     */
+    public static byte[] decode(byte[][] shards, boolean[] shardPresent, long objectSize,
+                                ShardTopology topology) throws IOException {
+        return decode(shards, shardPresent, objectSize, topology.dataShards(), topology.parityShards());
     }
 
     /**

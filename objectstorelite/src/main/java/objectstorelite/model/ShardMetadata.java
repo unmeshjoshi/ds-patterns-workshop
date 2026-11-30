@@ -17,6 +17,14 @@ public record ShardMetadata(
     public ShardMetadata {
     }
 
+    public ShardMetadata(int shardIndex, long shardSize, long objectSize, ShardTopology topology) {
+        this(shardIndex, shardSize, objectSize, topology.dataShards(), topology.parityShards());
+    }
+
+    public ShardTopology topology() {
+        return new ShardTopology(dataShards, parityShards);
+    }
+
     public String serialize() {
         return "index=" + shardIndex + "\n" +
                 "shardSize=" + shardSize + "\n" +

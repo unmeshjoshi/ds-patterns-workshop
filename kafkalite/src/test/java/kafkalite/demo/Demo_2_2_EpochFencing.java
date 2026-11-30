@@ -74,6 +74,7 @@ class Demo_2_2_EpochFencing extends ZookeeperTestHarness {
             BrokerServer broker1 = cluster.getNode(BROKER_1);
             BrokerServer broker2 = cluster.getNode(BROKER_2);
             BrokerServer broker3 = cluster.getNode(BROKER_3);
+            cluster.tickUntil(() -> !broker1.aliveBrokers().isEmpty());
 
             // ---- Phase 1: Controller 1 (epoch 1) assigns orders-0 to Broker 1 ----
             System.out.println("\n--- Phase 1: Controller 1 (epoch 1) active ---");
@@ -152,6 +153,7 @@ class Demo_2_2_EpochFencing extends ZookeeperTestHarness {
             BrokerServer broker1 = cluster.getNode(BROKER_1);
             BrokerServer broker2 = cluster.getNode(BROKER_2);
             BrokerServer broker3 = cluster.getNode(BROKER_3);
+            cluster.tickUntil(() -> !broker1.aliveBrokers().isEmpty());
 
             // ---- Phase 1: Controller 1 (epoch 1) assigns orders-0 to Broker 1 ----
             System.out.println("\n--- Phase 1: Controller 1 (epoch 1) active ---");

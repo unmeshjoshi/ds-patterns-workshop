@@ -6,6 +6,7 @@ import objectstorelite.client.ObjectStoreClient;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
 import objectstorelite.model.ObjectMeta;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.model.VersionEntry;
 import objectstorelite.server.StorageNode;
 import org.junit.jupiter.api.DisplayName;
@@ -87,7 +88,7 @@ public class Demo_5_4_ShardLayoutAndMetadata {
                 .useSimulatedNetwork()
                 .build((peerIds, params) -> {
                     int index = nodeIds.indexOf(params.id());
-                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, DATA_SHARDS, PARITY_SHARDS);
+                    return new StorageNode(peerIds, params, nodePaths.get(index), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                 })
                 .start()) {
 

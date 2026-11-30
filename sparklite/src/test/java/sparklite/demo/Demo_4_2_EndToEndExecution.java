@@ -5,6 +5,7 @@ import com.tickloom.testkit.Cluster;
 import objectstorelite.client.ObjectStoreClient;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.server.StorageNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -124,7 +125,7 @@ public class Demo_4_2_EndToEndExecution {
                     String name = params.id().name();
                     if (name.startsWith("storage-node-")) {
                         int idx = storageNodeIds.indexOf(params.id());
-                        return new StorageNode(peerIds, params, storagePaths.get(idx), mapper, DATA_SHARDS, PARITY_SHARDS);
+                        return new StorageNode(peerIds, params, storagePaths.get(idx), mapper, new ShardTopology(DATA_SHARDS, PARITY_SHARDS));
                     } else if (name.equals("spark-driver")) {
                         return new SparkLiteDriver(params);
                     } else {

@@ -77,7 +77,7 @@ public class Gossiper extends Replica {
     }
 
     @Override
-    protected TickCompletableFuture<?> onInit() {
+    protected TickCompletableFuture<?> onStart() {
         this.endpointStates = new ConcurrentHashMap<>();
         this.failureDetector = new PhiAccrualFailureDetector();
         this.heartBeatState = new HeartBeatState(this.generation, 1);

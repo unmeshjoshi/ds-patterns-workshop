@@ -6,12 +6,12 @@ import com.tickloom.Replica;
 import com.tickloom.future.TickCompletableFuture;
 import com.tickloom.messaging.Message;
 import com.tickloom.messaging.MessageType;
-import com.tickloom.messaging.RequestCallback;
 import objectstorelite.codec.ErasureCodec;
 import objectstorelite.codec.ErasureSetMapper;
 import objectstorelite.model.ErasureSet;
 import objectstorelite.model.ObjectMeta;
 import objectstorelite.model.ShardMetadata;
+import objectstorelite.model.ShardTopology;
 import objectstorelite.model.VersionEntry;
 import objectstorelite.protocol.*;
 import objectstorelite.storage.AtomicFiles;
@@ -20,10 +20,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 import static objectstorelite.protocol.ObjectStoreProtocol.*;
@@ -55,23 +53,29 @@ public class StorageNode extends Replica {
 
     private final Path dataDir;
     private final ErasureSetMapper mapper;
-    private final int dataShards;
-    private final int parityShards;
+    private final ShardTopology topology;
 
-    private volatile boolean online = true;
+    public record LockInfo(String lockUid, long expiryTick) {
+        public boolean isExpired(long tick) {
+            return tick >= expiryTick;
+        }
+    }
+
+    private final Map<String, LockInfo> grantedLocks = new HashMap<>();
+    private long currentTick = 0;
+    public static final long DEFAULT_LOCK_LEASE_TICKS = 20;
     private int writesHandled = 0;
     private int readsHandled = 0;
 
     public StorageNode(List<ProcessId> peerIds, ProcessParams processParams, Path dataDir) {
-        this(peerIds, processParams, dataDir, null, 4, 2);
+        this(peerIds, processParams, dataDir, null, new ShardTopology(4, 2));
     }
 
     public StorageNode(List<ProcessId> peerIds, ProcessParams processParams, Path dataDir,
-                       ErasureSetMapper mapper, int dataShards, int parityShards) {
+                       ErasureSetMapper mapper, ShardTopology topology) {
         super(peerIds, processParams);
         this.dataDir = dataDir;
-        this.dataShards = dataShards;
-        this.parityShards = parityShards;
+        this.topology = Objects.requireNonNull(topology, "topology");
         this.mapper = (mapper != null) ? mapper : createDefaultMapper();
         try {
             Files.createDirectories(dataDir);
@@ -109,26 +113,25 @@ public class StorageNode extends Replica {
                 Map.entry(LIST_KEYS, this::handleListKeys),
                 Map.entry(LIST_KEYS_RESPONSE, this::handleListKeysResponse),
                 Map.entry(GET_META, this::handleGetMeta),
-                Map.entry(GET_META_RESPONSE, this::handleGetMetaResponse)
+                Map.entry(GET_META_RESPONSE, this::handleGetMetaResponse),
+
+                // Internal Distributed Locking (dsync) Operations
+                Map.entry(LOCK, this::handleLock),
+                Map.entry(LOCK_RESPONSE, this::handleLockResponse),
+                Map.entry(UNLOCK, this::handleUnlock),
+                Map.entry(UNLOCK_RESPONSE, this::handleUnlockResponse)
         );
     }
 
     @Override
-    protected TickCompletableFuture<?> onInit() {
+    protected TickCompletableFuture<?> onStart() {
         return TickCompletableFuture.completed(null);
     }
 
     @Override
     protected void onTick() {
-        // Periodic background maintenance
-    }
-
-    public void setOnline(boolean online) {
-        this.online = online;
-    }
-
-    public boolean isOnline() {
-        return online;
+        currentTick++;
+        grantedLocks.entrySet().removeIf(entry -> entry.getValue().isExpired(currentTick));
     }
 
     public Path dataDir() {
@@ -147,12 +150,30 @@ public class StorageNode extends Replica {
         return mapper;
     }
 
+    public ShardTopology topology() {
+        return topology;
+    }
+
+    public boolean hasLock(String bucket, String key) {
+        String resource = bucket + "/" + key;
+        LockInfo info = grantedLocks.get(resource);
+        return info != null && !info.isExpired(currentTick);
+    }
+
+    public LockInfo getLockInfo(String bucket, String key) {
+        return grantedLocks.get(bucket + "/" + key);
+    }
+
+    public long currentTick() {
+        return currentTick;
+    }
+
     public int dataShards() {
-        return dataShards;
+        return topology.dataShards();
     }
 
     public int parityShards() {
-        return parityShards;
+        return topology.parityShards();
     }
 
     public Path resolveObjectDir(String bucket, String key) {
@@ -176,91 +197,79 @@ public class StorageNode extends Replica {
     // =========================================================================
 
     private void handlePutObject(Message msg) {
-        if (!online) return;
         PutObjectRequest request = deserializePayload(msg.payload(), PutObjectRequest.class);
         try {
             ErasureSet set = mapper.setFor(request.key());
+            String lockUid = UUID.randomUUID().toString();
+
+            TickCompletableFuture<String> putFuture;
             if (request.ifNoneMatch()) {
                 // -------------------------------------------------------------------------
-                // ARCHITECTURE NOTE: how put-if-absent is actually made atomic
+                // ARCHITECTURE NOTE: how put-if-absent is made atomic
                 //
                 // Delta Lake commits by creating _delta_log/<version>.json *only if absent*. That
                 // one conditional write is what makes a multi-file table update atomic, so the
                 // whole table format rests on whatever the store does here. Three real systems
-                // answer it three different ways.
+                // answer it three different ways:
                 //
-                // 1. AWS S3 -- serialise per key, no lock anywhere.
-                //    S3 keeps bytes in one subsystem and a "keymap" index in another: key ->
-                //    {blobId, size, etag, version}. The keymap is partitioned by key and each
-                //    partition is a consensus group, so every operation on one key has a total
-                //    order without anything global being ordered. A PUT writes the bytes first,
-                //    under a fresh never-reused blobId, where nothing references them and nobody
-                //    can see them; then proposes ONE entry to that key's partition:
+                // 1. AWS S3 -- serialise per key in a dedicated metadata Keymap consensus tier.
+                //    Details on S3's strong consistency architecture (in-memory witness fleet,
+                //    cache coherence protocol, and metadata order of operations) are discussed
+                //    by Werner Vogels in "Diving Deep on S3 Consistency":
+                //    https://www.allthingsdistributed.com/2021/04/s3-strong-consistency.html
+                //    What is public: strong read-after-write since Dec 2020, and If-None-Match
+                //    on PutObject since Aug 2024.
                 //
-                //        CAS(key, expect = ABSENT, set = {blobId, size, etag})
+                // 2. Delta on S3 before Aug 2024 -- borrow an external CAS (DynamoDB).
+                //    S3DynamoDBLogStore put a row in DynamoDB conditionally (attribute_not_exists)
+                //    and whoever won wrote the bytes to S3.
                 //
-                //    The check and the write are the same log entry, applied in log order on
-                //    every replica, so there is no instant between them. Lose the CAS and the
-                //    bytes are orphaned garbage to be collected -- exactly Delta's orphaned
-                //    parquet files when a commit loses the race.
+                // 3. MinIO -- a genuine distributed lock across the erasure set (dsync).
+                //    xl-storage/cmd/dsync takes an exclusive lock on the key across the erasure
+                //    set before checking existence and writing.
                 //
-                //    Read-after-write then falls out rather than being added: a PUT does not
-                //    return 200 until the CAS commits, and a GET resolves through the keymap, so
-                //    an acknowledged write cannot be unseen. S3's pre-2020 eventual consistency
-                //    was never in this mechanism -- it was the caches in front of the index
-                //    (hence the old "GET before PUT makes it eventual" caveat: the 404 populated
-                //    a negative cache) and reads served by lagging replicas.
+                // WHAT objectstorelite DOES:
                 //
-                //    AWS has not published the mechanism; the shape above is forced by the
-                //    problem rather than confirmed. What is public: strong read-after-write since
-                //    Dec 2020, and If-None-Match on PutObject since Aug 2024.
-                //
-                // 2. Delta on S3 before Aug 2024 -- borrow a CAS that *is* exposed.
-                //    S3 must always have had CAS internally; it simply did not offer it to
-                //    clients. So S3DynamoDBLogStore put a row in DynamoDB conditionally
-                //    (attribute_not_exists) and whoever won wrote the bytes to S3. Same
-                //    primitive, but arbitration now lives in a different system from the data:
-                //    if the row commits and the S3 write does not, the arbiter and the storage
-                //    disagree about who owns version N, and that recovery is real code. One
-                //    atomic operation became two plus a reconciliation problem, which is why
-                //    native conditional PUT was worth the wait.
-                //
-                // 3. MinIO -- a genuine distributed lock.
-                //    MinIO has no single metadata authority to serialise at: several nodes must
-                //    agree before shards are committed. So xl-storage/cmd/dsync takes an
-                //    exclusive lock on the key across the erasure set before checking existence
-                //    and writing. This is the one of the three that really is locking -- and,
-                //    being a lock, it is held over time and therefore needs lease expiry, which
-                //    is the fencing problem demo 2.2 is about. CAS has no interval to defend.
-                //
-                // WHAT objectstorelite DOES, AND WHAT IT COSTS
-                //
-                // Neither of the above: the coordinator checks existence and then writes, as two
-                // separate asynchronous steps. The check resolves on a later tick than the write,
-                // so two concurrent PUTs for the same absent key can both pass the check and both
-                // commit -- a distributed TOCTOU, and a violation of the put-if-absent contract
-                // Delta depends on. Demo 6.5 passes because tickloom is deterministic and the
-                // demo does not interleave them, not because the race is closed.
-                //
-                // Closing it needs one of: a lock manager across the erasure set (MinIO's answer,
-                // and a lot of machinery), or a single authority per key that orders the check and
-                // the write together (S3's answer, which would mean a consensus-backed keymap
-                // rather than reading existence from the shards). Both are out of scope here; the
-                // gap is recorded instead so nobody mistakes this for the real guarantee.
+                // Following MinIO's dsync pattern, the coordinator acquires an exclusive
+                // distributed lock across a majority quorum of the erasure set nodes (acquireLock)
+                // before evaluating existence and writing shards. Once the operation completes,
+                // the lock is released across the set. This eliminates the distributed TOCTOU
+                // (Time-Of-Check to Time-Of-Use) race for put-if-absent.
                 // -------------------------------------------------------------------------
-                checkObjectExists(request.bucket(), request.key(), set, (exists, err) -> {
-                    if (err != null) {
-                        PutObjectResponse clientResp = PutObjectResponse.fail(request.bucket(), request.key(), err);
-                        sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
-                    } else if (exists) {
-                        PutObjectResponse clientResp = PutObjectResponse.fail(request.bucket(), request.key(), "PreconditionFailed: Object already exists");
-                        sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
-                    } else {
-                        coordinatePutObject(msg, request, set);
-                    }
+                putFuture = acquireLock(request.bucket(), request.key(), lockUid, set)
+                        .thenCompose(v -> checkObjectExists(request.bucket(), request.key(), set))
+                        .thenCompose(exists -> {
+                            if (Boolean.TRUE.equals(exists)) {
+                                TickCompletableFuture<String> failed = new TickCompletableFuture<>();
+                                failed.fail(new IllegalStateException("PreconditionFailed: Object already exists"));
+                                return failed;
+                            }
+                            return coordinatePutObject(request, set);
+                        });
+
+                putFuture.whenComplete((versionId, error) -> {
+                    releaseLock(request.bucket(), request.key(), lockUid, set)
+                            .whenComplete((ignored, releaseErr) -> {
+                                if (error != null) {
+                                    PutObjectResponse clientResp = PutObjectResponse.fail(request.bucket(), request.key(), error.getMessage());
+                                    sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
+                                } else {
+                                    PutObjectResponse clientResp = PutObjectResponse.ok(request.bucket(), request.key(), versionId);
+                                    sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
+                                }
+                            });
                 });
             } else {
-                coordinatePutObject(msg, request, set);
+                putFuture = coordinatePutObject(request, set);
+                putFuture.whenComplete((versionId, error) -> {
+                    if (error != null) {
+                        PutObjectResponse clientResp = PutObjectResponse.fail(request.bucket(), request.key(), error.getMessage());
+                        sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
+                    } else {
+                        PutObjectResponse clientResp = PutObjectResponse.ok(request.bucket(), request.key(), versionId);
+                        sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
+                    }
+                });
             }
         } catch (Exception e) {
             logger.warn("{}: Failed to coordinate PutObject: {}", id, e.getMessage());
@@ -269,53 +278,93 @@ public class StorageNode extends Replica {
         }
     }
 
-    private void coordinatePutObject(Message msg, PutObjectRequest request, ErasureSet set) {
+    private TickCompletableFuture<String> coordinatePutObject(PutObjectRequest request, ErasureSet set) {
         try {
-            int totalShards = set.size();
-            int ds = (totalShards == dataShards + parityShards) ? dataShards : (totalShards * 2 / 3);
-            int ps = totalShards - ds;
-
-            byte[][] shards = ErasureCodec.encode(request.data(), ds, ps);
+            ShardTopology setTopology = topology.resolveFor(set);
+            byte[][] shards = ErasureCodec.encode(request.data(), setTopology);
             long shardSize = shards[0].length;
             String versionId = UUID.randomUUID().toString();
 
-            PutShardQuorumCallback callback = new PutShardQuorumCallback(msg, request, versionId, ds, ps);
-
-            List<ProcessId> nodes = set.nodes();
-            for (int i = 0; i < nodes.size(); i++) {
-                ProcessId targetNode = nodes.get(i);
-                int shardIndex = i;
-                byte[] shardData = shards[shardIndex];
-                ShardMetadata meta = new ShardMetadata(shardIndex, shardSize, request.data().length, ds, ps);
-                PutShardRequest shardReq = new PutShardRequest(request.bucket(), request.key(), versionId, shardIndex, shardData, meta);
-                sendInternalRequest(shardReq, targetNode, PUT_SHARD, callback);
-            }
+            return this.<PutShardResponse>quorumRequest(PUT_SHARD)
+                    .to(set.nodes())
+                    .withPayloadPerNode((node, i) -> {
+                        int shardIndex = i;
+                        byte[] shardData = shards[shardIndex];
+                        ShardMetadata meta = new ShardMetadata(shardIndex, shardSize, request.data().length, setTopology);
+                        return new PutShardRequest(request.bucket(), request.key(), versionId, shardIndex, shardData, meta);
+                    })
+                    .withQuorumSize(setTopology.writeQuorum())
+                    .countResponseIf(resp -> resp != null && resp.success())
+                    .send()
+                    .thenApply(responses -> versionId);
         } catch (Exception e) {
             logger.warn("{}: Failed to coordinate PutObject encoding: {}", id, e.getMessage());
-            PutObjectResponse clientResp = PutObjectResponse.fail(request.bucket(), request.key(), e.getMessage());
-            sendClientResponse(msg, clientResp, PUT_OBJECT_RESPONSE);
+            TickCompletableFuture<String> failed = new TickCompletableFuture<>();
+            failed.fail(e);
+            return failed;
         }
     }
 
-    private interface ExistsCallback {
-        void onResult(boolean exists, String error);
+    private TickCompletableFuture<Boolean> checkObjectExists(String bucket, String key, ErasureSet set) {
+        TickCompletableFuture<Boolean> existsFuture = new TickCompletableFuture<>();
+        this.<GetMetaResponse>quorumRequest(GET_META, new GetMetaRequest(bucket, key))
+                .to(set.nodes())
+                .withQuorumSize(1)
+                .countResponseIf(resp -> resp != null && resp.exists() && resp.latestVersion() != null && !resp.latestVersion().deleted())
+                .send()
+                .whenComplete((responses, error) -> {
+                    if (responses != null && !responses.isEmpty()) {
+                        existsFuture.complete(true);
+                    } else {
+                        existsFuture.complete(false);
+                    }
+                });
+        return existsFuture;
     }
 
-    private void checkObjectExists(String bucket, String key, ErasureSet set, ExistsCallback callback) {
-        List<ProcessId> nodes = set.nodes();
-        CheckExistsCallback existsCb = new CheckExistsCallback(nodes.size(), callback);
-        for (ProcessId node : nodes) {
-            GetMetaRequest metaReq = new GetMetaRequest(bucket, key);
-            sendInternalRequest(metaReq, node, GET_META, existsCb);
-        }
+    public TickCompletableFuture<Void> acquireLock(String bucket, String key, String lockUid, ErasureSet set) {
+        return acquireLock(bucket, key, lockUid, LockRequest.DEFAULT_LEASE_TICKS, set);
+    }
+
+    public TickCompletableFuture<Void> acquireLock(String bucket, String key, String lockUid, long leaseTicks, ErasureSet set) {
+        int lockQuorum = set.nodes().size() / 2 + 1;
+        LockRequest req = new LockRequest(bucket, key, lockUid, leaseTicks);
+
+        TickCompletableFuture<Void> lockFuture = new TickCompletableFuture<>();
+        this.<LockResponse>quorumRequest(LOCK, req)
+                .to(set.nodes())
+                .withQuorumSize(lockQuorum)
+                .countResponseIf(resp -> resp != null && resp.granted())
+                .send()
+                .whenComplete((responses, error) -> {
+                    if (error != null) {
+                        releaseLock(bucket, key, lockUid, set)
+                                .whenComplete((v, err) -> lockFuture.fail(
+                                        new IllegalStateException("Failed to acquire distributed lock for " + key + ": " + error.getMessage(), error)
+                                ));
+                    } else {
+                        lockFuture.complete(null);
+                    }
+                });
+        return lockFuture;
+    }
+
+    public TickCompletableFuture<Void> releaseLock(String bucket, String key, String lockUid, ErasureSet set) {
+        int unlockQuorum = set.nodes().size() / 2 + 1;
+        UnlockRequest req = new UnlockRequest(bucket, key, lockUid);
+        return this.<UnlockResponse>quorumRequest(UNLOCK, req)
+                .to(set.nodes())
+                .withQuorumSize(unlockQuorum)
+                .countResponseIf(resp -> resp != null && resp.success())
+                .send()
+                .thenApply(responses -> (Void) null);
     }
 
     private void handleGetObject(Message msg) {
-        if (!online) return;
         GetObjectRequest request = deserializePayload(msg.payload(), GetObjectRequest.class);
-        coordinateGetObject(request.bucket(), request.key(), (reconstructed, error) -> {
+        coordinateGetObject(request.bucket(), request.key()).whenComplete((reconstructed, error) -> {
             if (error != null) {
-                sendClientResponse(msg, GetObjectResponse.fail(request.bucket(), request.key(), error), GET_OBJECT_RESPONSE);
+                sendClientResponse(msg, GetObjectResponse.fail(request.bucket(), request.key(), error.getMessage()), GET_OBJECT_RESPONSE);
             } else {
                 sendClientResponse(msg, GetObjectResponse.ok(request.bucket(), request.key(), reconstructed), GET_OBJECT_RESPONSE);
             }
@@ -323,11 +372,10 @@ public class StorageNode extends Replica {
     }
 
     private void handleGetObjectRange(Message msg) {
-        if (!online) return;
         GetObjectRangeRequest request = deserializePayload(msg.payload(), GetObjectRangeRequest.class);
-        coordinateGetObject(request.bucket(), request.key(), (reconstructed, error) -> {
+        coordinateGetObject(request.bucket(), request.key()).whenComplete((reconstructed, error) -> {
             if (error != null) {
-                sendClientResponse(msg, GetObjectRangeResponse.fail(request.bucket(), request.key(), error), GET_OBJECT_RANGE_RESPONSE);
+                sendClientResponse(msg, GetObjectRangeResponse.fail(request.bucket(), request.key(), error.getMessage()), GET_OBJECT_RANGE_RESPONSE);
             } else {
                 int start = (int) Math.max(0, request.offset());
                 if (start >= reconstructed.length) {
@@ -343,40 +391,68 @@ public class StorageNode extends Replica {
         });
     }
 
-    private interface ObjectFetchCallback {
-        void onResult(byte[] data, String error);
-    }
-
-    private void coordinateGetObject(String bucket, String key, ObjectFetchCallback callback) {
+    private TickCompletableFuture<byte[]> coordinateGetObject(String bucket, String key) {
         try {
             ErasureSet set = mapper.setFor(key);
-            int totalShards = set.size();
-            int ds = (totalShards == dataShards + parityShards) ? dataShards : (totalShards * 2 / 3);
-            int ps = totalShards - ds;
+            ShardTopology setTopology = topology.resolveFor(set);
+            int ds = setTopology.dataShards();
 
-            GetShardQuorumCallback shardCb = new GetShardQuorumCallback(totalShards, ds, ps, callback);
-            List<ProcessId> nodes = set.nodes();
-            for (int i = 0; i < nodes.size(); i++) {
-                ProcessId targetNode = nodes.get(i);
-                GetShardRequest shardReq = GetShardRequest.full(bucket, key, null, i);
-                sendInternalRequest(shardReq, targetNode, GET_SHARD, shardCb);
-            }
+            return this.<GetShardResponse>quorumRequest(GET_SHARD)
+                    .to(set.nodes())
+                    .withPayloadPerNode((node, i) -> GetShardRequest.full(bucket, key, null, i))
+                    .withQuorumSize(setTopology.readQuorum())
+                    .countResponseIf(resp -> resp != null && resp.success())
+                    .send()
+                    .thenApply(responses -> {
+                        try {
+                            long objSize = -1;
+                            byte[][] shards = new byte[set.size()][];
+                            boolean[] shardPresent = new boolean[set.size()];
+                            for (GetShardResponse resp : responses.values()) {
+                                int shardIndex = resp.shardIndex();
+                                shards[shardIndex] = resp.shardData();
+                                shardPresent[shardIndex] = true;
+                                if (resp.metadata() != null && objSize < 0) {
+                                    objSize = resp.metadata().objectSize();
+                                }
+                            }
+                            if (objSize < 0) {
+                                for (byte[] s : shards) {
+                                    if (s != null) {
+                                        objSize = (long) s.length * ds;
+                                        break;
+                                    }
+                                }
+                            }
+                            return ErasureCodec.decode(shards, shardPresent, objSize, setTopology);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
         } catch (Exception e) {
-            callback.onResult(null, e.getMessage());
+            TickCompletableFuture<byte[]> failed = new TickCompletableFuture<>();
+            failed.fail(e);
+            return failed;
         }
     }
 
     private void handleGetObjectSize(Message msg) {
-        if (!online) return;
         GetObjectSizeRequest request = deserializePayload(msg.payload(), GetObjectSizeRequest.class);
         try {
             ErasureSet set = mapper.setFor(request.key());
-            List<ProcessId> nodes = set.nodes();
-            GetObjectSizeCallback sizeCb = new GetObjectSizeCallback(msg, request, nodes.size());
-            for (ProcessId node : nodes) {
-                GetMetaRequest metaReq = new GetMetaRequest(request.bucket(), request.key());
-                sendInternalRequest(metaReq, node, GET_META, sizeCb);
-            }
+            this.<GetMetaResponse>quorumRequest(GET_META, new GetMetaRequest(request.bucket(), request.key()))
+                    .to(set.nodes())
+                    .withQuorumSize(1)
+                    .countResponseIf(resp -> resp != null && resp.exists() && resp.latestVersion() != null && !resp.latestVersion().deleted())
+                    .send()
+                    .whenComplete((responses, err) -> {
+                        if (responses != null && !responses.isEmpty()) {
+                            GetMetaResponse resp = responses.values().iterator().next();
+                            sendClientResponse(msg, GetObjectSizeResponse.ok(request.bucket(), request.key(), resp.latestVersion().objectSize()), GET_OBJECT_SIZE_RESPONSE);
+                        } else {
+                            sendClientResponse(msg, GetObjectSizeResponse.fail(request.bucket(), request.key(), "Object not found or deleted"), GET_OBJECT_SIZE_RESPONSE);
+                        }
+                    });
         } catch (Exception e) {
             sendClientResponse(msg, GetObjectSizeResponse.fail(request.bucket(), request.key(), e.getMessage()), GET_OBJECT_SIZE_RESPONSE);
         }
@@ -391,18 +467,29 @@ public class StorageNode extends Replica {
      * and why table formats work hard to avoid it.
      */
     private void handleListObjects(Message msg) {
-        if (!online) return;
         ListObjectsRequest request = deserializePayload(msg.payload(), ListObjectsRequest.class);
         try {
             // Storage nodes only — NOT getAllNodes(). On a shared bus that would send
             // ListKeys to brokers and Spark workers, which have no handler for it, and the
             // listing would silently miss whatever those ticks were waiting on.
             List<ProcessId> nodes = mapper.allNodes();
-            ListKeysCallback listCb = new ListKeysCallback(msg, request, nodes.size());
-            for (ProcessId node : nodes) {
-                ListKeysRequest keysReq = new ListKeysRequest(request.bucket(), request.prefix());
-                sendInternalRequest(keysReq, node, LIST_KEYS, listCb);
-            }
+            this.<ListKeysResponse>quorumRequest(LIST_KEYS, new ListKeysRequest(request.bucket(), request.prefix()))
+                    .to(nodes)
+                    .waitForAll()
+                    .send()
+                    .whenComplete((responses, error) -> {
+                        Set<String> union = new HashSet<>();
+                        if (responses != null) {
+                            for (ListKeysResponse resp : responses.values()) {
+                                if (resp != null && resp.success()) {
+                                    union.addAll(resp.keys());
+                                }
+                            }
+                        }
+                        List<String> keys = new ArrayList<>(union);
+                        Collections.sort(keys);
+                        sendClientResponse(msg, ListObjectsResponse.ok(request.bucket(), request.prefix(), keys), LIST_OBJECTS_RESPONSE);
+                    });
         } catch (Exception e) {
             sendClientResponse(msg, ListObjectsResponse.fail(request.bucket(), request.prefix(), e.getMessage()),
                     LIST_OBJECTS_RESPONSE);
@@ -411,7 +498,6 @@ public class StorageNode extends Replica {
 
     /** Peer role: the keys this node holds locally, found by walking for xl.meta files. */
     private void handleListKeys(Message msg) {
-        if (!online) return;
         ListKeysRequest request = deserializePayload(msg.payload(), ListKeysRequest.class);
         try {
             Path bucketDir = dataDir.resolve("buckets").resolve(request.bucket());
@@ -438,20 +524,24 @@ public class StorageNode extends Replica {
     }
 
     private void handleDeleteObject(Message msg) {
-        if (!online) return;
         DeleteObjectRequest request = deserializePayload(msg.payload(), DeleteObjectRequest.class);
         try {
             ErasureSet set = mapper.setFor(request.key());
             String versionId = UUID.randomUUID().toString();
-            int totalShards = set.size();
-            int ds = (totalShards == dataShards + parityShards) ? dataShards : (totalShards * 2 / 3);
-            int ps = totalShards - ds;
+            ShardTopology setTopology = topology.resolveFor(set);
 
-            DeleteShardQuorumCallback deleteCb = new DeleteShardQuorumCallback(msg, request, versionId, ds, ps);
-            for (ProcessId node : set.nodes()) {
-                DeleteShardRequest shardReq = new DeleteShardRequest(request.bucket(), request.key(), versionId);
-                sendInternalRequest(shardReq, node, DELETE_SHARD, deleteCb);
-            }
+            this.<DeleteShardResponse>quorumRequest(DELETE_SHARD, new DeleteShardRequest(request.bucket(), request.key(), versionId))
+                    .to(set.nodes())
+                    .withQuorumSize(setTopology.writeQuorum())
+                    .countResponseIf(resp -> resp != null && resp.success())
+                    .send()
+                    .whenComplete((responses, error) -> {
+                        if (error != null) {
+                            sendClientResponse(msg, DeleteObjectResponse.fail(request.bucket(), request.key(), error.getMessage()), DELETE_OBJECT_RESPONSE);
+                        } else {
+                            sendClientResponse(msg, DeleteObjectResponse.ok(request.bucket(), request.key(), versionId), DELETE_OBJECT_RESPONSE);
+                        }
+                    });
         } catch (Exception e) {
             sendClientResponse(msg, DeleteObjectResponse.fail(request.bucket(), request.key(), e.getMessage()), DELETE_OBJECT_RESPONSE);
         }
@@ -463,310 +553,6 @@ public class StorageNode extends Replica {
             messageBus.sendMessage(responseMsg);
         } catch (IOException e) {
             logger.warn("{}: Failed to send client response: {}", id, e.getMessage());
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private void sendInternalRequest(Object request, ProcessId destination, MessageType messageType, RequestCallback<?> callback) {
-        String correlationId = idGen.generateCorrelationId("internal");
-        waitingList.add(correlationId, (RequestCallback<Object>) callback);
-
-        Message msg = createMessage(destination, correlationId, request, messageType);
-        try {
-            messageBus.sendMessage(msg);
-        } catch (IOException e) {
-            waitingList.handleError(correlationId, e);
-        }
-    }
-
-    // =========================================================================
-    // RequestWaitingList Callbacks for Scatter-Gather Coordinator Operations
-    // =========================================================================
-
-    private class PutShardQuorumCallback implements RequestCallback<PutShardResponse> {
-        private final Message clientMsg;
-        private final PutObjectRequest request;
-        private final String versionId;
-        private final int requiredAcks;
-        private final int maxFailures;
-        private int acks = 0;
-        private int failures = 0;
-        private boolean completed = false;
-
-        PutShardQuorumCallback(Message clientMsg, PutObjectRequest request, String versionId, int requiredAcks, int maxFailures) {
-            this.clientMsg = clientMsg;
-            this.request = request;
-            this.versionId = versionId;
-            this.requiredAcks = requiredAcks;
-            this.maxFailures = maxFailures;
-        }
-
-        @Override
-        public void onResponse(PutShardResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            if (resp != null && resp.success()) {
-                acks++;
-                if (acks >= requiredAcks) {
-                    completed = true;
-                    sendClientResponse(clientMsg, PutObjectResponse.ok(request.bucket(), request.key(), versionId), PUT_OBJECT_RESPONSE);
-                }
-            } else {
-                handleFailure("Write quorum not met");
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            handleFailure(error != null ? error.getMessage() : "Write quorum not met");
-        }
-
-        private void handleFailure(String error) {
-            failures++;
-            if (failures > maxFailures) {
-                completed = true;
-                sendClientResponse(clientMsg, PutObjectResponse.fail(request.bucket(), request.key(), error), PUT_OBJECT_RESPONSE);
-            }
-        }
-    }
-
-    private static class CheckExistsCallback implements RequestCallback<GetMetaResponse> {
-        private final int totalNodes;
-        private final ExistsCallback callback;
-        private int checked = 0;
-        private boolean completed = false;
-
-        CheckExistsCallback(int totalNodes, ExistsCallback callback) {
-            this.totalNodes = totalNodes;
-            this.callback = callback;
-        }
-
-        @Override
-        public void onResponse(GetMetaResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            checked++;
-            if (resp != null && resp.exists() && resp.latestVersion() != null) {
-                VersionEntry latest = resp.latestVersion();
-                if (!latest.deleted()) {
-                    completed = true;
-                    callback.onResult(true, null);
-                    return;
-                }
-            }
-            if (checked >= totalNodes) {
-                completed = true;
-                callback.onResult(false, null);
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            checked++;
-            if (checked >= totalNodes) {
-                completed = true;
-                callback.onResult(false, null);
-            }
-        }
-    }
-
-    private static class GetShardQuorumCallback implements RequestCallback<GetShardResponse> {
-        private final int ds;
-        private final int ps;
-        private final ObjectFetchCallback clientCallback;
-        private final byte[][] shards;
-        private final boolean[] shardPresent;
-        private int available = 0;
-        private int failed = 0;
-        private boolean completed = false;
-        private long objSize = -1;
-
-        GetShardQuorumCallback(int totalShards, int ds, int ps, ObjectFetchCallback clientCallback) {
-            this.ds = ds;
-            this.ps = ps;
-            this.clientCallback = clientCallback;
-            this.shards = new byte[totalShards][];
-            this.shardPresent = new boolean[totalShards];
-        }
-
-        @Override
-        public void onResponse(GetShardResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            if (resp != null && resp.success()) {
-                int shardIndex = resp.shardIndex();
-                shards[shardIndex] = resp.shardData();
-                shardPresent[shardIndex] = true;
-                if (resp.metadata() != null && objSize < 0) {
-                    objSize = resp.metadata().objectSize();
-                }
-                available++;
-                if (available >= ds) {
-                    completed = true;
-                    try {
-                        long size = objSize;
-                        if (size < 0) {
-                            for (byte[] s : shards) {
-                                if (s != null) {
-                                    size = (long) s.length * ds;
-                                    break;
-                                }
-                            }
-                        }
-                        byte[] reconstructed = ErasureCodec.decode(shards, shardPresent, size, ds, ps);
-                        clientCallback.onResult(reconstructed, null);
-                    } catch (Exception e) {
-                        clientCallback.onResult(null, e.getMessage());
-                    }
-                }
-            } else {
-                handleFailure("Failed to read shard");
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            handleFailure(error != null ? error.getMessage() : "Failed to read shard");
-        }
-
-        private void handleFailure(String error) {
-            failed++;
-            if (failed > ps) {
-                completed = true;
-                clientCallback.onResult(null, "Read quorum failed: " + failed + " nodes unavailable");
-            }
-        }
-    }
-
-    private class GetObjectSizeCallback implements RequestCallback<GetMetaResponse> {
-        private final Message clientMsg;
-        private final GetObjectSizeRequest request;
-        private final int totalNodes;
-        private int checked = 0;
-        private boolean completed = false;
-
-        GetObjectSizeCallback(Message clientMsg, GetObjectSizeRequest request, int totalNodes) {
-            this.clientMsg = clientMsg;
-            this.request = request;
-            this.totalNodes = totalNodes;
-        }
-
-        @Override
-        public void onResponse(GetMetaResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            checked++;
-            if (resp != null && resp.exists() && resp.latestVersion() != null) {
-                VersionEntry latest = resp.latestVersion();
-                if (!latest.deleted()) {
-                    completed = true;
-                    sendClientResponse(clientMsg, GetObjectSizeResponse.ok(request.bucket(), request.key(), latest.objectSize()), GET_OBJECT_SIZE_RESPONSE);
-                    return;
-                }
-            }
-            if (checked >= totalNodes) {
-                completed = true;
-                sendClientResponse(clientMsg, GetObjectSizeResponse.fail(request.bucket(), request.key(), "Object not found or deleted"), GET_OBJECT_SIZE_RESPONSE);
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            checked++;
-            if (checked >= totalNodes) {
-                completed = true;
-                sendClientResponse(clientMsg, GetObjectSizeResponse.fail(request.bucket(), request.key(), "Object not found or deleted"), GET_OBJECT_SIZE_RESPONSE);
-            }
-        }
-    }
-
-    private class ListKeysCallback implements RequestCallback<ListKeysResponse> {
-        private final Message clientMsg;
-        private final ListObjectsRequest request;
-        private final int totalNodes;
-        private final Set<String> union = new HashSet<>();
-        private int answered = 0;
-        private boolean completed = false;
-
-        ListKeysCallback(Message clientMsg, ListObjectsRequest request, int totalNodes) {
-            this.clientMsg = clientMsg;
-            this.request = request;
-            this.totalNodes = totalNodes;
-        }
-
-        @Override
-        public void onResponse(ListKeysResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            if (resp != null && resp.success()) {
-                union.addAll(resp.keys());
-            }
-            answered++;
-            if (answered >= totalNodes) {
-                finish();
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            answered++;
-            if (answered >= totalNodes) {
-                finish();
-            }
-        }
-
-        private void finish() {
-            completed = true;
-            List<String> keys = new ArrayList<>(union);
-            Collections.sort(keys);
-            sendClientResponse(clientMsg, ListObjectsResponse.ok(request.bucket(), request.prefix(), keys), LIST_OBJECTS_RESPONSE);
-        }
-    }
-
-    private class DeleteShardQuorumCallback implements RequestCallback<DeleteShardResponse> {
-        private final Message clientMsg;
-        private final DeleteObjectRequest request;
-        private final String versionId;
-        private final int requiredAcks;
-        private final int maxFailures;
-        private int acks = 0;
-        private int failures = 0;
-        private boolean completed = false;
-
-        DeleteShardQuorumCallback(Message clientMsg, DeleteObjectRequest request, String versionId, int requiredAcks, int maxFailures) {
-            this.clientMsg = clientMsg;
-            this.request = request;
-            this.versionId = versionId;
-            this.requiredAcks = requiredAcks;
-            this.maxFailures = maxFailures;
-        }
-
-        @Override
-        public void onResponse(DeleteShardResponse resp, ProcessId fromNode) {
-            if (completed) return;
-            if (resp != null && resp.success()) {
-                acks++;
-                if (acks >= requiredAcks) {
-                    completed = true;
-                    sendClientResponse(clientMsg, DeleteObjectResponse.ok(request.bucket(), request.key(), versionId), DELETE_OBJECT_RESPONSE);
-                }
-            } else {
-                handleFailure("Failed to delete shard");
-            }
-        }
-
-        @Override
-        public void onError(Exception error) {
-            if (completed) return;
-            handleFailure(error != null ? error.getMessage() : "Failed to delete shard");
-        }
-
-        private void handleFailure(String error) {
-            failures++;
-            if (failures > maxFailures) {
-                completed = true;
-                sendClientResponse(clientMsg, DeleteObjectResponse.fail(request.bucket(), request.key(), error), DELETE_OBJECT_RESPONSE);
-            }
         }
     }
 
@@ -790,14 +576,44 @@ public class StorageNode extends Replica {
         waitingList.handleResponse(msg.correlationId(), resp, msg.source());
     }
 
+    private void handleLock(Message msg) {
+        LockRequest request = deserializePayload(msg.payload(), LockRequest.class);
+        String resource = request.bucket() + "/" + request.key();
+        LockInfo current = grantedLocks.get(resource);
+        if (current == null || current.isExpired(currentTick) || current.lockUid().equals(request.lockUid())) {
+            long lease = request.leaseTicks() > 0 ? request.leaseTicks() : DEFAULT_LOCK_LEASE_TICKS;
+            grantedLocks.put(resource, new LockInfo(request.lockUid(), currentTick + lease));
+            sendClientResponse(msg, LockResponse.ok(), LOCK_RESPONSE);
+        } else {
+            sendClientResponse(msg, LockResponse.denied("Already locked by " + current.lockUid() + " until tick " + current.expiryTick()), LOCK_RESPONSE);
+        }
+    }
+
+    private void handleUnlock(Message msg) {
+        UnlockRequest request = deserializePayload(msg.payload(), UnlockRequest.class);
+        String resource = request.bucket() + "/" + request.key();
+        LockInfo current = grantedLocks.get(resource);
+        if (current != null && current.lockUid().equals(request.lockUid())) {
+            grantedLocks.remove(resource);
+        }
+        sendClientResponse(msg, UnlockResponse.ok(), UNLOCK_RESPONSE);
+    }
+
+    private void handleLockResponse(Message msg) {
+        LockResponse resp = deserializePayload(msg.payload(), LockResponse.class);
+        waitingList.handleResponse(msg.correlationId(), resp, msg.source());
+    }
+
+    private void handleUnlockResponse(Message msg) {
+        UnlockResponse resp = deserializePayload(msg.payload(), UnlockResponse.class);
+        waitingList.handleResponse(msg.correlationId(), resp, msg.source());
+    }
+
     // =========================================================================
     // Internal Disk / Shard Storage Handlers (Peer Role)
     // =========================================================================
 
     private void handlePutShard(Message msg) {
-        if (!online) {
-            return;
-        }
         PutShardRequest request = deserializePayload(msg.payload(), PutShardRequest.class);
         try {
             Path versionDir = resolveVersionDir(request.bucket(), request.key(), request.versionId());
@@ -847,9 +663,6 @@ public class StorageNode extends Replica {
     }
 
     private void handleGetShard(Message msg) {
-        if (!online) {
-            return;
-        }
         GetShardRequest request = deserializePayload(msg.payload(), GetShardRequest.class);
         try {
             Path objectDir = resolveObjectDir(request.bucket(), request.key());
@@ -912,9 +725,6 @@ public class StorageNode extends Replica {
     }
 
     private void handleDeleteShard(Message msg) {
-        if (!online) {
-            return;
-        }
         DeleteShardRequest request = deserializePayload(msg.payload(), DeleteShardRequest.class);
         try {
             Path objectDir = resolveObjectDir(request.bucket(), request.key());
@@ -935,9 +745,6 @@ public class StorageNode extends Replica {
     }
 
     private void handleGetMeta(Message msg) {
-        if (!online) {
-            return;
-        }
         GetMetaRequest request = deserializePayload(msg.payload(), GetMetaRequest.class);
         try {
             Path objectDir = resolveObjectDir(request.bucket(), request.key());

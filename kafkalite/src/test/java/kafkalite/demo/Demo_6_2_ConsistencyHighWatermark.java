@@ -36,8 +36,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>Followers receive updated {@code highWatermark} in subsequent {@code FetchResponse} frames.</li>
  *   <li>Failover verification: Leader crashes; surviving replicas have identical committed logs.</li>
  * </ol>
+ *
+ * <p>TRY IT: set {@code STALL_BROKER_3} to true. Broker 3 is partitioned away before the producer
+ * writes, and the High Watermark never moves off 0 — because {@code Partition.updateReplicaOffset}
+ * takes the minimum across <i>every</i> assigned replica, and one of them is stuck at 0. Broker 1
+ * and Broker 2 both hold all five records on disk, fully replicated, and no consumer may read a
+ * single one of them. Availability is now bounded by the slowest replica.
+ *
+ * <p>Real Kafka escapes this by shrinking the ISR: after {@code replica.lag.time.max.ms}, the leader
+ * drops the lagging replica from the in-sync set and the minimum is taken over what remains, so the
+ * High Watermark advances again. kafkalite has no ISR shrink, which is exactly why the knob leaves
+ * the partition wedged — the demo shows you the failure mode the timeout was invented to fix.
  */
 class Demo_6_2_ConsistencyHighWatermark extends ZookeeperTestHarness {
+
+    /** TRY IT: set to true — one partitioned replica pins the High Watermark at 0 forever. */
+    static final boolean STALL_BROKER_3 = false;
+
+    /** How long to let replication run when a replica is stalled and HW will never converge. */
+    private static final int TICKS_WHILE_STALLED = 500;
 
     private static final ProcessId BROKER_1 = ProcessId.of("broker-1");
     private static final ProcessId BROKER_2 = ProcessId.of("broker-2");
@@ -88,6 +105,12 @@ class Demo_6_2_ConsistencyHighWatermark extends ZookeeperTestHarness {
 
             printStatus("Initial", broker1, broker2, broker3);
 
+            if (STALL_BROKER_3) {
+                System.out.println("\n--- Step 1b: Broker 3 is partitioned away from the cluster ---");
+                cluster.isolateProcess(BROKER_3);
+                System.out.println("  🔌 Broker 3 can no longer fetch from the Leader — but it is still an assigned replica");
+            }
+
             // Step 2: Producer appends a batch of 5 messages to Leader (Broker 1)
             System.out.println("\n--- Step 2: Producer sends 5 messages to Leader (Broker 1) ---");
             for (int i = 1; i <= 5; i++) {
@@ -107,6 +130,37 @@ class Demo_6_2_ConsistencyHighWatermark extends ZookeeperTestHarness {
 
             // Step 3: Run cluster ticks to propagate replication across MessageBus
             System.out.println("\n--- Step 3: Followers fetch over MessageBus across ticks ---");
+            if (STALL_BROKER_3) {
+                for (int i = 0; i < TICKS_WHILE_STALLED; i++) {
+                    cluster.tick();
+                }
+                printStatus("After " + TICKS_WHILE_STALLED + " ticks, Broker 3 stalled", broker1, broker2, broker3);
+
+                assertEquals(5, broker2.lastOffsetFor(ORDERS_0), "Broker 2 replicated everything");
+                assertEquals(0, broker3.lastOffsetFor(ORDERS_0), "Broker 3 is partitioned and replicated nothing");
+                assertEquals(0, broker1.highWatermarkFor(ORDERS_0),
+                        "HW = min over ALL assigned replicas, so one stalled replica pins it at 0");
+                assertTrue(broker1.read(ORDERS_0, 1, FetchIsolation.HIGH_WATERMARK).isEmpty(),
+                        "nothing is committed, so nothing is readable");
+
+                System.out.println("""
+
+                        ── what failed ──
+                        Two of three brokers hold all five records, durably, on disk. The data is as
+                        replicated as it is ever going to get, and not one byte of it is readable.
+
+                        High Watermark = min(offset of every assigned replica). Broker 3 is stuck at 0,
+                        so the minimum is 0, so nothing is committed. A single unreachable replica did
+                        not slow the partition down — it stopped it.
+
+                        This is the pressure that produces the in-sync replica set. Kafka lets the
+                        leader declare a lagging replica out-of-sync after replica.lag.time.max.ms and
+                        take the minimum over the survivors instead. That trade is explicit: the
+                        partition regains availability, and acks=all now means 'all of whoever is
+                        still keeping up', which is a weaker promise than it first sounds.
+                        """);
+                return;
+            }
             cluster.tickUntil(() -> {
                 return broker1.highWatermarkFor(ORDERS_0) == 5
                         && broker2.lastOffsetFor(ORDERS_0) == 5
