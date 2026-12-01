@@ -3,9 +3,12 @@ package kafkalitekraft.raft;
 import com.tickloom.ProcessId;
 import com.tickloom.ProcessParams;
 import com.tickloom.future.TickCompletableFuture;
+import com.tickloom.messaging.AsyncQuorumCallback;
 import com.tickloom.messaging.Message;
 import com.tickloom.messaging.MessageBus;
 import com.tickloom.messaging.MessageType;
+import com.tickloom.messaging.RequestCallback;
+import com.tickloom.messaging.RequestWaitingList;
 import com.tickloom.network.MessageCodec;
 import com.tickloom.network.PeerType;
 import com.tickloom.util.Timeout;
@@ -22,12 +25,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -75,12 +76,12 @@ public class KafkaRaftClient implements AutoCloseable {
     private int lastApplied = 0;
     private int lastAppliedEpoch = 0;
     private final Map<ProcessId, Integer> matchIndex = new HashMap<>();
-    private final Set<ProcessId> votesGranted = new HashSet<>();
+    private final RequestWaitingList<String, Object> waitingList =
+            new RequestWaitingList<>(DEFAULT_FETCH_TIMEOUT_TICKS);
 
     // ========== PULL REPLICATION STATE (FOLLOWER & OBSERVER) ==========
     private int voterCursor = 0;
     private boolean fetchInFlight = false;
-    private long fetchSentAtTick = 0;
     private int ticksSinceLastFetch = DEFAULT_FETCH_INTERVAL_TICKS;
     private int ticksSinceBeginEpoch = 0;
     private long currentTick = 0;
@@ -139,6 +140,7 @@ public class KafkaRaftClient implements AutoCloseable {
         commitIndex = 0;
         lastApplied = 0;
         lastAppliedEpoch = 0;
+        waitingList.clear();
         fetchInFlight = false;
         currentLeader = null;
         lastNotifiedLeader = LeaderAndEpoch.UNKNOWN;
@@ -169,6 +171,7 @@ public class KafkaRaftClient implements AutoCloseable {
 
     public void onTick() {
         currentTick++;
+        waitingList.tick();
 
         if (!voter) {
             maybePullAsObserver();
@@ -256,14 +259,9 @@ public class KafkaRaftClient implements AutoCloseable {
 
     // region Pull Replication (Observer & Follower Voter)
 
-    private void maybePull(Runnable sendFetch, Runnable onTimeout) {
+    private void maybePull(Runnable sendFetch) {
         if (fetchInFlight) {
-            if (currentTick - fetchSentAtTick >= DEFAULT_FETCH_TIMEOUT_TICKS) {
-                fetchInFlight = false;
-                onTimeout.run();
-            } else {
-                return;
-            }
+            return;
         }
         ticksSinceLastFetch++;
         if (ticksSinceLastFetch < DEFAULT_FETCH_INTERVAL_TICKS) {
@@ -274,7 +272,7 @@ public class KafkaRaftClient implements AutoCloseable {
     }
 
     private void maybePullAsObserver() {
-        maybePull(this::sendObserverFetch, () -> rotateObserverTarget(null));
+        maybePull(this::sendObserverFetch);
     }
 
     private void sendObserverFetch() {
@@ -282,9 +280,21 @@ public class KafkaRaftClient implements AutoCloseable {
         KRaftFetchRequest req = new KRaftFetchRequest(
                 id, currentEpoch, lastApplied + 1, lastAppliedEpoch, false
         );
+        String correlationId = "meta-fetch-" + id + "-" + currentTick;
         fetchInFlight = true;
-        fetchSentAtTick = currentTick;
-        send(target, "meta-fetch-" + id + "-" + currentTick, req, KRaftMessageTypes.KRAFT_FETCH_REQUEST);
+        waitingList.add(correlationId, new RequestCallback<>() {
+            @Override
+            public void onResponse(Object response, ProcessId fromNode) {
+                handleObserverFetchResponse((KRaftFetchResponse) response, fromNode);
+            }
+
+            @Override
+            public void onError(Exception error) {
+                fetchInFlight = false;
+                rotateObserverTarget(null);
+            }
+        });
+        send(target, correlationId, req, KRaftMessageTypes.KRAFT_FETCH_REQUEST);
     }
 
     private void rotateObserverTarget(ProcessId suggestedLeader) {
@@ -327,7 +337,7 @@ public class KafkaRaftClient implements AutoCloseable {
     }
 
     private void maybePullAsFollowerVoter() {
-        maybePull(this::sendVoterFetchToLeader, () -> {});
+        maybePull(this::sendVoterFetchToLeader);
     }
 
     private void sendVoterFetchToLeader() {
@@ -338,9 +348,20 @@ public class KafkaRaftClient implements AutoCloseable {
         int lastEpoch = log.get(lastIdx).term();
         int fetchOffset = lastIdx + 1;
         KRaftFetchRequest req = new KRaftFetchRequest(id, currentEpoch, fetchOffset, lastEpoch, true);
+        String correlationId = "kraft-fetch-" + id + "-" + currentTick;
         fetchInFlight = true;
-        fetchSentAtTick = currentTick;
-        send(currentLeader, "kraft-fetch-" + id + "-" + currentTick, req, KRaftMessageTypes.KRAFT_FETCH_REQUEST);
+        waitingList.add(correlationId, new RequestCallback<>() {
+            @Override
+            public void onResponse(Object response, ProcessId fromNode) {
+                handleVoterFetchResponse((KRaftFetchResponse) response, fromNode);
+            }
+
+            @Override
+            public void onError(Exception error) {
+                fetchInFlight = false;
+            }
+        });
+        send(currentLeader, correlationId, req, KRaftMessageTypes.KRAFT_FETCH_REQUEST);
     }
 
     public void handleKRaftFetchRequest(Message message) {
@@ -387,11 +408,10 @@ public class KafkaRaftClient implements AutoCloseable {
 
     public void handleKRaftFetchResponse(Message message) {
         KRaftFetchResponse resp = messageCodec.decode(message.payload(), KRaftFetchResponse.class);
-        if (!voter) {
-            handleObserverFetchResponse(resp, message.source());
-            return;
-        }
+        waitingList.handleResponse(message.correlationId(), resp, message.source());
+    }
 
+    private void handleVoterFetchResponse(KRaftFetchResponse resp, ProcessId source) {
         fetchInFlight = false;
 
         if (resp.epoch() > currentEpoch) {
@@ -410,7 +430,7 @@ public class KafkaRaftClient implements AutoCloseable {
             return;
         }
 
-        currentLeader = resp.leaderId() != null ? resp.leaderId() : message.source();
+        currentLeader = resp.leaderId() != null ? resp.leaderId() : source;
         notifyLeaderChangeIfNeeded();
         resetElectionTimeout();
 
@@ -530,12 +550,7 @@ public class KafkaRaftClient implements AutoCloseable {
             becomeFollower(response.epoch());
             return;
         }
-        if (state == RaftState.CANDIDATE && response.epoch() == currentEpoch && response.voteGranted()) {
-            votesGranted.add(message.source());
-            if (votesGranted.size() >= getMajority()) {
-                becomeLeader();
-            }
-        }
+        waitingList.handleResponse(message.correlationId(), response, message.source());
     }
 
     private boolean isLogUpToDate(int candidateLastIndex, int candidateLastEpoch) {
@@ -548,20 +563,41 @@ public class KafkaRaftClient implements AutoCloseable {
     private void startElection() {
         becomeCandidate();
         votedFor = id;
-        votesGranted.clear();
-        votesGranted.add(id);
         persistQuorumState();
 
-        if (votesGranted.size() >= getMajority()) {
-            becomeLeader();
-            return;
-        }
+        int electionEpoch = currentEpoch;
+        AsyncQuorumCallback<RequestVoteResponse> voteQuorum = new AsyncQuorumCallback<>(
+                voterIds.size(),
+                getMajority(),
+                resp -> resp != null && resp.voteGranted()
+        );
+        voteQuorum.getQuorumFuture().whenComplete((responses, error) -> {
+            if (error == null && state == RaftState.CANDIDATE && currentEpoch == electionEpoch) {
+                becomeLeader();
+            }
+        });
+
+        // Count this candidate's own vote
+        voteQuorum.onResponse(new RequestVoteResponse(electionEpoch, true), id);
+
         RequestVoteRequest request = new RequestVoteRequest(
-                currentEpoch, id, getLastLogIndex(), getLastLogEpoch()
+                electionEpoch, id, getLastLogIndex(), getLastLogEpoch()
         );
         for (ProcessId v : voterIds) {
             if (!v.equals(id)) {
-                send(v, "vote-" + id + "-" + currentEpoch + "-" + v, request, KRaftMessageTypes.REQUEST_VOTE_REQUEST);
+                String correlationId = "vote-" + id + "-" + electionEpoch + "-" + v;
+                waitingList.add(correlationId, new RequestCallback<>() {
+                    @Override
+                    public void onResponse(Object response, ProcessId fromNode) {
+                        voteQuorum.onResponse((RequestVoteResponse) response, fromNode);
+                    }
+
+                    @Override
+                    public void onError(Exception error) {
+                        voteQuorum.onError(error);
+                    }
+                });
+                send(v, correlationId, request, KRaftMessageTypes.REQUEST_VOTE_REQUEST);
             }
         }
     }
