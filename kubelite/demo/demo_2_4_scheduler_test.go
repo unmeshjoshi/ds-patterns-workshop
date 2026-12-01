@@ -25,9 +25,9 @@ import (
 //	BIND                — write the chosen node onto the pod in etcd. Nothing
 //	                      is scheduled until that write lands.
 //
-// TRY IT: flip worker-node-4 to api.NodeReady in schedulerNodes below and re-run — it survives
-// FILTER and, being empty, immediately wins SCORE. Add a fifth node while you are there. The
-// assertions are derived from this table rather than naming nodes, so the demo follows it.
+// TRY IT: flip worker-node-4 to api.NodeReady in schedulerNodes below and re-run. It survives
+// FILTER and, being empty, wins SCORE. You can also add a fifth node; the assertions are
+// derived from this table.
 var schedulerNodes = []struct {
 	name   string
 	status api.NodeStatus

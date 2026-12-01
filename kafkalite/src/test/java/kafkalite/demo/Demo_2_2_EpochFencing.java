@@ -41,10 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class Demo_2_2_EpochFencing extends ZookeeperTestHarness {
 
     // TRY IT: in the `without` test, change setEpochFencingEnabled(false) to true. The test then
-    //         FAILS with "Timeout waiting for condition" — and that failure is the point: it is
-    //         waiting for the leader to revert to broker-1, which now never happens because the
-    //         stale request is rejected. One boolean is the whole difference between the two
-    //         halves of this demo.
+    //         fails with "Timeout waiting for condition" because broker-3 rejects the stale
+    //         epoch-1 request and the leader never reverts to broker-1.
     //
     //         Larger exercise: assign several partitions instead of just orders-0. The zombie
     //         corrupts every one of them, because nothing about the bug is partition-specific.

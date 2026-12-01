@@ -32,9 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class Demo_3_2_PartitionAssignment {
 
-    // TRY IT: change NUM_PARTITIONS to 24 or 36. Whatever the count, exactly 1/N of the
-    //         partitions move when the Nth broker joins — that ratio is the whole point.
-    //         Keep it divisible by both 3 and 4, or the assignment cannot be even.
+    // TRY IT: change NUM_PARTITIONS to 24 or 36. Whatever the count, 1/N of the partitions move
+    //         when the Nth broker joins. Keep it divisible by both 3 and 4 so the assignment stays even.
     static final int NUM_PARTITIONS = 12;
     static final int INITIAL_BROKERS = 3;
     static final int TOTAL_KEYS = 10_000;

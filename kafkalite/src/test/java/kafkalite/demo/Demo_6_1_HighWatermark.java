@@ -42,15 +42,14 @@ import static org.junit.jupiter.api.Assertions.*;
  *       replication completes; after HW advances, data is durable across leader failure.</li>
  * </ul>
  *
- * <p>TRY IT: set {@code REPLICATE_BEFORE_CRASH} to true. The consumer does exactly the same unsafe
- * thing — reads at LOG_END, below any commit guarantee — and this time the record survives, because
- * the follower happened to catch up first. That is the honest shape of the anomaly: LOG_END is not
- * a read that always loses data, it is a race you sometimes win. A guarantee you keep by luck is
- * not a guarantee, which is what the High Watermark exists to replace.
+ * <p>TRY IT: set {@code REPLICATE_BEFORE_CRASH} to true. The consumer still reads at LOG_END
+ * (below the High Watermark), and this time the record survives because the follower catches up
+ * before the crash. Reading at LOG_END is a race against replication; the High Watermark removes
+ * that race.
  */
 class Demo_6_1_HighWatermark extends ZookeeperTestHarness {
 
-    /** TRY IT: set to true — the dirty read gets away with it, this time. */
+    /** TRY IT: set to true: the dirty read succeeds when replication finishes before the crash. */
     static final boolean REPLICATE_BEFORE_CRASH = false;
 
     private static final ProcessId BROKER_1 = ProcessId.of("broker-1");

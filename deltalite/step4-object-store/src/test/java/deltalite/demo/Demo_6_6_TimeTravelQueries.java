@@ -34,15 +34,14 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>Time-travel queries: Seamlessly query the exact state of the table at Version 1 and Version 2.</li>
  * </ol>
  *
- * <p>TRY IT: set {@code MARK_OLD_FILE_REMOVED} to false. Nothing about the data changes — both
- * Parquet files are written either way, and both are still sitting in the object store. What
- * changes is what the log says is <i>active</i>: without the {@link RemoveFile}, version 2 claims
- * both files, so the table reports seven rows and Alice appears twice, at $1000 and at $800. The
- * log, not the file listing, is the table.
+ * <p>TRY IT: set {@code MARK_OLD_FILE_REMOVED} to false. Both Parquet files are still written and
+ * sit in the object store, while the log changes which files are <i>active</i>: without
+ * {@link RemoveFile}, version 2 includes both files, so the table reports seven rows and Alice
+ * appears twice (at $1000 and $800). The log defines the table.
  */
 public class Demo_6_6_TimeTravelQueries {
 
-    /** TRY IT: set to false — version 2 keeps the v1 file active too, and rows double up. */
+    /** TRY IT: set to false: version 2 keeps the v1 file active too, and rows double up. */
     static final boolean MARK_OLD_FILE_REMOVED = true;
 
     public static final int DATA_SHARDS = 4;

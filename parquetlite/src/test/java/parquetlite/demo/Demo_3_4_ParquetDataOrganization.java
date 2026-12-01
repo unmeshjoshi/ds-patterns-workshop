@@ -102,14 +102,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class Demo_3_4_ParquetDataOrganization {
 
     // TRY IT: change ROW_GROUP_SIZE to 1024 or 2048 and watch the row-group count fall.
-    //         Note it is a target size in BYTES, not a row count — Parquet closes a row group
-    //         once the buffered data reaches it, so the count depends on how well the data
-    //         compresses. Large enough, and the whole file becomes a single row group, which
-    //         is why a badly chosen size destroys predicate pushdown: one group means nothing
-    //         can be skipped.
+    //         This is a target size in bytes (not a row count): Parquet closes a row group once
+    //         buffered data reaches it, so the count depends on compression. If the target is
+    //         too large, the whole file collapses into one row group and predicate pushdown can
+    //         no longer skip any data.
     static final int ROW_GROUP_SIZE = 512;
 
-    /** TRY IT: any id from C001 to C045 — watch which row group the statistics pick. */
+    /** TRY IT: pick any id from C001 to C045 to see which row group the statistics select. */
     static final String WANTED_CUSTOMER = "C019";
 
     /** The column the lookup searches on, and the one field it actually wants. */

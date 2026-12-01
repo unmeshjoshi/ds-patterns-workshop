@@ -48,12 +48,11 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class Demo_5_4_ShardLayoutAndMetadata {
 
-    // TRY IT: change DATA_SHARDS to 8 and PARITY_SHARDS to 4 — RS(8,4) across 12 nodes. The
-    //         shard directory grows to 12 entries and xl.meta records the new K/M, but the
-    //         object's storage overhead stays at 1.5x: RS(8,4) costs the same as RS(4,2) while
-    //         tolerating twice as many failures. Wider stripes are strictly better on
-    //         durability-per-byte — which is why MinIO defaults to large erasure sets, and why
-    //         the limit is how many independent drives you actually have.
+    // TRY IT: change DATA_SHARDS to 8 and PARITY_SHARDS to 4 for RS(8,4) across 12 nodes. The
+    //         shard directory grows to 12 entries and xl.meta records the new K/M, while storage
+    //         overhead stays at 1.5x and failure tolerance doubles from 2 to 4 drives. MinIO
+    //         defaults to wide erasure sets for this reason, bounded by how many independent
+    //         drives the cluster has.
     public static final int DATA_SHARDS = 4;
     public static final int PARITY_SHARDS = 2;
     public static final int TOTAL_SHARDS = DATA_SHARDS + PARITY_SHARDS;

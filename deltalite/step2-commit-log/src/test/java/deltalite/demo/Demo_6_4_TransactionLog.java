@@ -28,16 +28,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * committed actions</i>, so data can sit on disk fully written and still not be part of the
  * table. Visibility stops being a property of the filesystem and becomes a property of the log.
  *
- * <p>TRY IT: set {@code COMMIT_THE_TRANSFER} to false. The data files are still written and the
- * bytes are still on disk — and the table stays at the opening balances forever, with the log
- * holding only the opening commit. Uncommitted data is not "pending"; it is invisible.
+ * <p>TRY IT: set {@code COMMIT_THE_TRANSFER} to false. The data files are written to disk, yet
+ * the table stays at the opening balances and the log holds only the opening commit. Uncommitted
+ * data stays invisible to readers.
  */
 class Demo_6_4_TransactionLog {
 
     @TempDir
     Path tempDir;
 
-    /** TRY IT: set to false — the data files are written and the table never changes. */
+    /** TRY IT: set to false: the data files are written, and the table never changes. */
     static final boolean COMMIT_THE_TRANSFER = true;
 
     private static final int OPENING_BALANCE = 100;

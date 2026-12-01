@@ -38,10 +38,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * </ol>
  *
  * <p>TRY IT: set {@code STALL_BROKER_3} to true. Broker 3 is partitioned away before the producer
- * writes, and the High Watermark never moves off 0 — because {@code Partition.updateReplicaOffset}
- * takes the minimum across <i>every</i> assigned replica, and one of them is stuck at 0. Broker 1
- * and Broker 2 both hold all five records on disk, fully replicated, and no consumer may read a
- * single one of them. Availability is now bounded by the slowest replica.
+ * writes, and the High Watermark stays at 0 because {@code Partition.updateReplicaOffset} takes
+ * the minimum across <i>every</i> assigned replica, and one replica is stuck at 0. Broker 1 and
+ * Broker 2 both hold all five records on disk, yet no consumer can read them while availability
+ * is bounded by the slowest replica.
  *
  * <p>Real Kafka escapes this by shrinking the ISR: after {@code replica.lag.time.max.ms}, the leader
  * drops the lagging replica from the in-sync set and the minimum is taken over what remains, so the
@@ -50,7 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class Demo_6_2_ConsistencyHighWatermark extends ZookeeperTestHarness {
 
-    /** TRY IT: set to true — one partitioned replica pins the High Watermark at 0 forever. */
+    /** TRY IT: set to true: one partitioned replica pins the High Watermark at 0. */
     static final boolean STALL_BROKER_3 = false;
 
     /** How long to let replication run when a replica is stalled and HW will never converge. */

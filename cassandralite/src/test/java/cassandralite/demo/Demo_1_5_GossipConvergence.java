@@ -40,8 +40,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("Demo 1.5: Gossip Convergence")
 public class Demo_1_5_GossipConvergence {
 
-    // TRY IT: add 512 and 1024. Bootstrap stays flat; dissemination grows by about one round each
-    //         time the cluster doubles. That gap is the whole lesson.
+    // TRY IT: add 512 and 1024. Bootstrap rounds stay flat while dissemination grows by about
+    //         one round each time the cluster doubles.
     static final List<Integer> CLUSTER_SIZES = List.of(4, 8, 16, 32, 64, 128, 200);
 
     /** How many nodes every other node is told about at startup. Cassandra's seed list. */

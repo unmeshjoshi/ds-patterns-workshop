@@ -23,8 +23,8 @@ import (
 //   validator, and writer to the Consistent Core.
 //
 // TRY IT: add "worker-node-2" to nodeNames below. Each kubelet registers itself through the
-// API server and appears as its own record under /registry/nodes/ — nothing else in this demo
-// changes, because every step below is driven from the list.
+// API server and appears as its own record under /registry/nodes/. Every step below is driven
+// from this list.
 var nodeNames = []string{"worker-node-1"}
 
 func TestDemo_1_2_NodeRegistration(t *testing.T) {

@@ -30,9 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  */
 class Demo_1_1_BrokerRegistration extends ZookeeperTestHarness {
 
-    // TRY IT: add ProcessId.of("broker-4") to this list. It registers itself and nothing else
-    //         in the demo changes — registration is self-service, and the assertions below are
-    //         derived from the list rather than written out.
+    // TRY IT: add ProcessId.of("broker-4") to this list. Each broker registers itself, and the
+    //         assertions below are derived from this list.
     private static final List<ProcessId> BROKERS = List.of(
             ProcessId.of("broker-1"), ProcessId.of("broker-2"), ProcessId.of("broker-3"));
 

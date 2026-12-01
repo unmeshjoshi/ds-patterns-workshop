@@ -40,13 +40,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * then both write. It is the atomic claim that makes the protocol correct — the check just
  * turns a lost write into a fast, polite failure.
  *
- * <p>TRY IT: set {@code A_RETRIES} to false — the rejection still happens, but nobody acts on it,
- * so A's work is simply lost. Optimistic concurrency does not make conflicts go away; it makes them
- * visible and cheap to handle, and someone still has to do the handling.
+ * <p>TRY IT: set {@code A_RETRIES} to false. The commit rejection still happens, and because
+ * nobody retries, A's work is lost. Optimistic concurrency surfaces conflicts so the caller can
+ * retry them.
  */
 class Demo_6_5_OptimisticConcurrency {
 
-    /** TRY IT: set to false — A never retries, and only B's row survives. */
+    /** TRY IT: set to false: A never retries, and only B's row survives. */
     static final boolean A_RETRIES = true;
 
     @TempDir

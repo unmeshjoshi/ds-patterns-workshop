@@ -39,10 +39,9 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class Demo_5_3_ReedSolomonFailureReconstruction {
 
-    // TRY IT: change K (DATA_SHARDS) to 8 and M (PARITY_SHARDS) to 4 — RS(8,4) across 12 drives.
-    //         Everything below derives from these two numbers: the node count, how many are
-    //         killed in each scenario, and the storage overhead. Nothing else needs editing.
-    //         Then you can lose any 4 drives simultaneously without data loss!
+    // TRY IT: change DATA_SHARDS to 8 and PARITY_SHARDS to 4 for RS(8,4) across 12 drives.
+    //         The node count, failure scenarios, and storage overhead all derive from these two
+    //         numbers, and the cluster then tolerates up to 4 simultaneous drive failures.
     public static final int DATA_SHARDS = 4;
     public static final int PARITY_SHARDS = 2;
     public static final int TOTAL_SHARDS = DATA_SHARDS + PARITY_SHARDS;

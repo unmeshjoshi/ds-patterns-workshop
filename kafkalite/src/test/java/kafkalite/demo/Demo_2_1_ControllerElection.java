@@ -32,8 +32,8 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class Demo_2_1_ControllerElection extends ZookeeperTestHarness {
 
-    // TRY IT: add ProcessId.of("broker-4") to BROKERS. Exactly one is still controller,
-    //         and all four caches converge — nothing else in this demo changes.
+    // TRY IT: add ProcessId.of("broker-4") to BROKERS. Exactly one broker becomes controller,
+    //         and all four metadata caches converge.
     private static final List<ProcessId> BROKERS = List.of(
             ProcessId.of("broker-1"),
             ProcessId.of("broker-2"),

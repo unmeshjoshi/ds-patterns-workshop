@@ -23,9 +23,8 @@ import (
 // Controllers and Schedulers in Kubernetes rely on ListWatch to maintain
 // up-to-date in-memory views of cluster state with zero database polling load.
 //
-// TRY IT: add more names to baselinePods. Every one of them existed before the client
-// connected, and LIST emits an Added for each — which is the guarantee that a controller
-// starting late never misses state it was not around to see.
+// TRY IT: add more names to baselinePods. Every pod existed before the client connected,
+// and LIST emits an Added event for each, so a controller starting late still sees prior state.
 var baselinePods = []string{"initial-pod"}
 
 func TestDemo_1_3_ListWatch(t *testing.T) {

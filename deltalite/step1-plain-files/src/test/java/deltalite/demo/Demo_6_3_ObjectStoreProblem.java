@@ -26,16 +26,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <i>"these two files take effect together"</i>, so a reader between them sees money that
  * exists nowhere.
  *
- * <p>TRY IT: set {@code CREDIT_FIRST} to true. The anomaly does not disappear, it inverts — the
- * reader briefly sees money that exists twice instead of money that has vanished. Neither order is
- * safe, because ordering was never the problem.
+ * <p>TRY IT: set {@code CREDIT_FIRST} to true. The anomaly inverts: the reader briefly sees
+ * money counted twice instead of missing. Two separate file writes cannot be atomic in either
+ * order.
  */
 class Demo_6_3_ObjectStoreProblem {
 
     @TempDir
     Path tempDir;
 
-    /** TRY IT: set to true — the anomaly inverts, money briefly exists twice. */
+    /** TRY IT: set to true: the anomaly inverts and money briefly exists twice. */
     static final boolean CREDIT_FIRST = false;
 
     private static final int OPENING_BALANCE = 100;
