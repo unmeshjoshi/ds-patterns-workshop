@@ -25,7 +25,7 @@ public class TaskResultCallback<T> implements RequestCallback<TaskResultResponse
     }
 
     @Override
-    public synchronized void onResponse(TaskResultResponse response, ProcessId fromNode) {
+    public void onResponse(TaskResultResponse response, ProcessId fromNode) {
         if (!response.success()) {
             waiter.jobFailed(new RuntimeException(
                     "Task for partition " + response.partitionId() + " failed: " + response.error()));
@@ -40,7 +40,7 @@ public class TaskResultCallback<T> implements RequestCallback<TaskResultResponse
     }
 
     @Override
-    public synchronized void onError(Exception error) {
+    public void onError(Exception error) {
         waiter.jobFailed(error);
     }
 }

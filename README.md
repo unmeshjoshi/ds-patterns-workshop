@@ -4,7 +4,7 @@ Small, runnable models of the systems covered in the workshop. Every demo shown 
 
 This checkout holds: Cassandra, Delta Lake, Kafka, kafkalite-kraft, MinIO, Parquet, Spark and Kubernetes
 
-Companion code for the *Design Patterns of Distributed Systems* workshop and for [*Patterns of Distributed Systems*](https://martinfowler.com/books/patterns-distributed.html).
+Companion code for the *Design Patterns of Distributed Systems* workshop based on the book [*Patterns of Distributed Systems*](https://martinfowler.com/books/patterns-distributed.html).
 
 ## Run it
 

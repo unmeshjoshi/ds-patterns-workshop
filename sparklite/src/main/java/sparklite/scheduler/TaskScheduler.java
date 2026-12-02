@@ -74,7 +74,7 @@ public class TaskScheduler {
         this.taskSender = Objects.requireNonNull(taskSender, "taskSender");
     }
 
-    public synchronized void handleWorkerRegistration(RegisterWorkerRequest request) {
+    public void handleWorkerRegistration(RegisterWorkerRequest request) {
         WorkerInfo info = new WorkerInfo(request.workerId(), request.cores(), request.hostNodeId());
         workers.put(request.workerId(), info);
         logger.info("Registered worker '{}' on host '{}' with {} cores",
@@ -83,7 +83,7 @@ public class TaskScheduler {
 
     private final RequestWaitingList<Integer, TaskResultResponse> requestWaitingList = new RequestWaitingList<>(1000);
 
-    public synchronized <T> TickCompletableFuture<List<T>> submitTasks(List<RDDLiteTask<T>> tasks, RDDLite<T> rdd) {
+    public <T> TickCompletableFuture<List<T>> submitTasks(List<RDDLiteTask<T>> tasks, RDDLite<T> rdd) {
         if (workers.isEmpty()) {
             throw new IllegalStateException("No workers registered to execute tasks");
         }
@@ -158,7 +158,7 @@ public class TaskScheduler {
         return waiter.completionFuture();
     }
 
-    public synchronized void handleTaskResult(TaskResultResponse response) {
+    public void handleTaskResult(TaskResultResponse response) {
         if (!response.success()) {
             requestWaitingList.handleError(response.taskId(),
                     new RuntimeException("Task " + response.taskId() + " failed: " + response.error()));
@@ -167,23 +167,23 @@ public class TaskScheduler {
         requestWaitingList.handleResponse(response.taskId(), response);
     }
 
-    public synchronized void tick() {
+    public void tick() {
         requestWaitingList.tick();
     }
 
-    public synchronized int getNumWorkers() {
+    public int getNumWorkers() {
         return workers.size();
     }
 
-    public synchronized TaskLocality getTaskLocality(int taskId) {
+    public TaskLocality getTaskLocality(int taskId) {
         return taskLocalities.get(taskId);
     }
 
-    public synchronized String getAssignedWorker(int taskId) {
+    public String getAssignedWorker(int taskId) {
         return taskWorkers.get(taskId);
     }
 
-    public synchronized Map<String, Integer> getWorkerTaskCounts() {
+    public Map<String, Integer> getWorkerTaskCounts() {
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (WorkerInfo w : workers.values()) {
             counts.put(w.getWorkerId(), w.getTasksAssigned());
