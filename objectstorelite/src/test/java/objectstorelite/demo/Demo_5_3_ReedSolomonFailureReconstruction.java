@@ -6,15 +6,23 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.io.*;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.stream.IntStream;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SLIDE: Reed-Solomon Encode and Reconstruct   (demo 5.3)
@@ -46,6 +54,170 @@ public class Demo_5_3_ReedSolomonFailureReconstruction {
     public static final int PARITY_SHARDS = 2;
     public static final int TOTAL_SHARDS = DATA_SHARDS + PARITY_SHARDS;
 
+    public static final String VIDEO_RESOURCE = "BigBuckBunny_320x180.mp4";
+
+    @TempDir
+    Path tempClusterDir;
+
+    @Test
+    @DisplayName("5.3 · RS(K,M) reconstructs the video bit-for-bit when M nodes fail, and fails at M+1")
+    void demonstrateVideoReconstructionUnderNodeFailures() throws Exception {
+        printBanner();
+
+        SourceVideo video = ingestSourceVideo(VIDEO_RESOURCE);
+        List<Path> shardPaths = encodeAndDistributeShards(video);
+
+        verifyToleratedFailureReconstructsBitForBit(video, shardPaths);
+        verifyExceedingParityLimitFailsQuorum(video, shardPaths);
+
+        printKeyTakeaway();
+    }
+
+    // ===============================================================================
+    // Step 1: Ingest source video
+    // ===============================================================================
+
+    private record SourceVideo(Path path, long sizeBytes, String sha256) {}
+
+    private SourceVideo ingestSourceVideo(String resourceName) throws Exception {
+        InputStream resourceStream = getClass().getClassLoader().getResourceAsStream(resourceName);
+        assertNotNull(resourceStream, "Test video file " + resourceName + " must be present");
+
+        Path sourceVideo = tempClusterDir.resolve("original_" + resourceName);
+        try (resourceStream; OutputStream os = new BufferedOutputStream(Files.newOutputStream(sourceVideo))) {
+            resourceStream.transferTo(os);
+        }
+
+        SourceVideo video = new SourceVideo(sourceVideo, Files.size(sourceVideo), computeSha256(sourceVideo));
+        System.out.printf("\n--- 1. Source Video Ingestion ---\n");
+        System.out.printf("  Filename:    %s\n", resourceName);
+        System.out.printf("  File size:   %,d bytes (%.2f MB)\n", video.sizeBytes(), toMegabytes(video.sizeBytes()));
+        System.out.printf("  SHA-256:     %s\n", video.sha256());
+        return video;
+    }
+
+    // ===============================================================================
+    // Step 2: Encode and distribute shards across storage nodes
+    // ===============================================================================
+
+    private List<Path> encodeAndDistributeShards(SourceVideo video) throws IOException {
+        System.out.printf("\n--- 2. RS(%d,%d) Sharding across %d Storage Nodes ---\n",
+                DATA_SHARDS, PARITY_SHARDS, TOTAL_SHARDS);
+
+        long encodeStart = System.currentTimeMillis();
+        List<ShardFile> shardFiles;
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(video.path()))) {
+            shardFiles = ErasureCodec.encodeStreamToFiles(
+                    in,
+                    tempClusterDir.resolve("staging"),
+                    DATA_SHARDS,
+                    PARITY_SHARDS,
+                    ErasureCodec.DEFAULT_BLOCK_SIZE
+            );
+        }
+        long encodeMs = System.currentTimeMillis() - encodeStart;
+
+        List<Path> storedShardPaths = distributeToStorageNodes(shardFiles);
+        System.out.printf("  Encoding completed in %d ms (%,.1f MB/s)\n",
+                encodeMs, throughputMbPerSec(video.sizeBytes(), encodeMs));
+        return storedShardPaths;
+    }
+
+    private List<Path> distributeToStorageNodes(List<ShardFile> shardFiles) throws IOException {
+        List<Path> storedShardPaths = new ArrayList<>(TOTAL_SHARDS);
+        for (int i = 0; i < TOTAL_SHARDS; i++) {
+            Path nodeDir = tempClusterDir.resolve("storage-node-" + i);
+            Files.createDirectories(nodeDir);
+
+            Path targetShard = nodeDir.resolve("part." + (i + 1));
+            Files.move(shardFiles.get(i).path(), targetShard);
+            storedShardPaths.add(targetShard);
+
+            String role = (i < DATA_SHARDS) ? "DATA  " : "PARITY";
+            int roleIndex = (i < DATA_SHARDS) ? i : i - DATA_SHARDS;
+            System.out.printf("  Node %d [%s shard %d]: %,10d bytes  -> %s\n",
+                    i, role, roleIndex, Files.size(targetShard), targetShard.getFileName());
+        }
+        return storedShardPaths;
+    }
+
+    // ===============================================================================
+    // Step 3: Scenario A — M node failures (tolerated)
+    // ===============================================================================
+
+    private void verifyToleratedFailureReconstructsBitForBit(SourceVideo video, List<Path> shardPaths)
+            throws Exception {
+        System.out.printf("%n--- 3. Scenario A: Failure of %d Nodes (the limit RS(%d,%d) tolerates) ---%n",
+                PARITY_SHARDS, DATA_SHARDS, PARITY_SHARDS);
+
+        List<Path> availableShards = simulateNodeFailures(shardPaths, spreadKills(PARITY_SHARDS));
+        System.out.printf("  Surviving healthy nodes:     %d of %d (exact K=%d quorum met)%n",
+                TOTAL_SHARDS - PARITY_SHARDS, TOTAL_SHARDS, DATA_SHARDS);
+
+        Path reconstructed = tempClusterDir.resolve("reconstructed_scenario_a.mp4");
+        long decodeStart = System.currentTimeMillis();
+        reconstructVideo(availableShards, video.sizeBytes(), reconstructed);
+        long decodeMs = System.currentTimeMillis() - decodeStart;
+
+        String reconstructedSha256 = computeSha256(reconstructed);
+        System.out.printf("  Reconstruction time: %d ms (%,.1f MB/s)\n",
+                decodeMs, throughputMbPerSec(video.sizeBytes(), decodeMs));
+        System.out.printf("  Reconstructed SHA:   %s\n", reconstructedSha256);
+        System.out.printf("  Original SHA:        %s\n", video.sha256());
+
+        assertEquals(video.sha256(), reconstructedSha256,
+                "Reconstructed 62MB video must be 100% bit-exact with original!");
+        System.out.println("  ✅ Bit-for-bit identical verification succeeded!");
+    }
+
+    // ===============================================================================
+    // Step 4: Scenario B — M + 1 node failures (quorum lost)
+    // ===============================================================================
+
+    private void verifyExceedingParityLimitFailsQuorum(SourceVideo video, List<Path> shardPaths) {
+        int failedCount = PARITY_SHARDS + 1;
+        System.out.printf("%n--- 4. Scenario B: Failure of %d Nodes (one past the M=%d parity limit) ---%n",
+                failedCount, PARITY_SHARDS);
+
+        List<Path> availableShards = simulateNodeFailures(shardPaths, firstNodes(failedCount));
+        System.out.printf("  Surviving healthy nodes:   %d of %d (BELOW K=%d quorum!)%n",
+                TOTAL_SHARDS - failedCount, TOTAL_SHARDS, DATA_SHARDS);
+
+        Path failedOutput = tempClusterDir.resolve("failed.mp4");
+        IOException thrown = assertThrows(IOException.class,
+                () -> reconstructVideo(availableShards, video.sizeBytes(), failedOutput));
+
+        System.out.printf("  🛑 Read Quorum Rejected: \"%s\"\n", thrown.getMessage());
+        assertTrue(thrown.getMessage().contains("Quorum not met"), "Must fail with quorum error");
+    }
+
+    // ===============================================================================
+    // Helpers: failure simulation, decoding, hashing, and reporting
+    // ===============================================================================
+
+    private static List<Path> simulateNodeFailures(List<Path> shardPaths, List<Integer> deadNodes) {
+        List<Path> availableShards = new ArrayList<>(shardPaths);
+        for (int dead : deadNodes) {
+            availableShards.set(dead, null);
+            System.out.printf("  💥 Node %d (%s shard): KILLED (drive unreadable)%n", dead, shardRole(dead));
+        }
+        return availableShards;
+    }
+
+    private static void reconstructVideo(List<Path> availableShards, long originalSize, Path outputFile)
+            throws IOException {
+        try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(outputFile))) {
+            ErasureCodec.decodeFilesToStream(
+                    availableShards,
+                    out,
+                    originalSize,
+                    DATA_SHARDS,
+                    PARITY_SHARDS,
+                    ErasureCodec.DEFAULT_BLOCK_SIZE
+            );
+        }
+    }
+
     /**
      * Picks {@code count} shard indices to destroy, alternating between the data shards and the
      * parity shards. Killing only parity would be the easy case — RS has to rebuild real data.
@@ -65,143 +237,29 @@ public class Demo_5_3_ReedSolomonFailureReconstruction {
         return kills;
     }
 
-    public static final String VIDEO_RESOURCE = "BigBuckBunny_320x180.mp4";
+    private static List<Integer> firstNodes(int count) {
+        return IntStream.range(0, count).boxed().toList();
+    }
 
-    @TempDir
-    Path tempClusterDir;
+    private static String shardRole(int index) {
+        return index < DATA_SHARDS ? "Data" : "Parity";
+    }
 
-    @Test
-    @DisplayName("5.3 · RS(K,M) reconstructs the video bit-for-bit when M nodes fail, and fails at M+1")
-    void demonstrateVideoReconstructionUnderNodeFailures() throws Exception {
+    private static double toMegabytes(long bytes) {
+        return bytes / (1024.0 * 1024.0);
+    }
+
+    private static double throughputMbPerSec(long bytes, long elapsedMs) {
+        return toMegabytes(bytes) / (Math.max(1, elapsedMs) / 1000.0);
+    }
+
+    private static void printBanner() {
         System.out.println("\n" + "=".repeat(72));
         System.out.println(" DEMO 5.3: REED-SOLOMON RECONSTRUCTION WITH 62MB VIDEO UNDER NODE FAILURES");
         System.out.println("=".repeat(72));
+    }
 
-        // 1. Locate and inspect video resource
-        InputStream resourceStream = getClass().getClassLoader().getResourceAsStream(VIDEO_RESOURCE);
-        assertNotNull(resourceStream, "Test video file " + VIDEO_RESOURCE + " must be present");
-
-        Path sourceVideo = tempClusterDir.resolve("original_" + VIDEO_RESOURCE);
-        try (resourceStream; OutputStream os = new BufferedOutputStream(Files.newOutputStream(sourceVideo))) {
-            resourceStream.transferTo(os);
-        }
-
-        long originalSize = Files.size(sourceVideo);
-        String originalSha256 = computeSha256(sourceVideo);
-
-        System.out.printf("\n--- 1. Source Video Ingestion ---\n");
-        System.out.printf("  Filename:    %s\n", VIDEO_RESOURCE);
-        System.out.printf("  File size:   %,d bytes (%.2f MB)\n", originalSize, originalSize / (1024.0 * 1024.0));
-        System.out.printf("  SHA-256:     %s\n", originalSha256);
-
-        // 2. Encode across 6 storage nodes
-        System.out.printf("\n--- 2. RS(%d,%d) Sharding across %d Storage Nodes ---\n",
-                DATA_SHARDS, PARITY_SHARDS, TOTAL_SHARDS);
-
-        List<Path> nodeDirectories = new ArrayList<>();
-        for (int i = 0; i < TOTAL_SHARDS; i++) {
-            Path nodeDir = tempClusterDir.resolve("storage-node-" + i);
-            Files.createDirectories(nodeDir);
-            nodeDirectories.add(nodeDir);
-        }
-
-        long encodeStart = System.currentTimeMillis();
-        List<ShardFile> shardFiles;
-        try (InputStream in = new BufferedInputStream(Files.newInputStream(sourceVideo))) {
-            shardFiles = ErasureCodec.encodeStreamToFiles(
-                    in,
-                    tempClusterDir.resolve("staging"),
-                    DATA_SHARDS,
-                    PARITY_SHARDS,
-                    ErasureCodec.DEFAULT_BLOCK_SIZE
-            );
-        }
-        long encodeMs = System.currentTimeMillis() - encodeStart;
-
-        // Distribute each shard to its respective storage node
-        List<Path> storedShardPaths = new ArrayList<>();
-        for (int i = 0; i < TOTAL_SHARDS; i++) {
-            Path targetShard = nodeDirectories.get(i).resolve("part." + (i + 1));
-            Files.move(shardFiles.get(i).path(), targetShard);
-            storedShardPaths.add(targetShard);
-
-            long shardBytes = Files.size(targetShard);
-            String role = (i < DATA_SHARDS) ? "DATA  " : "PARITY";
-            System.out.printf("  Node %d [%s shard %d]: %,10d bytes  -> %s\n",
-                    i, role, (i < DATA_SHARDS ? i : i - DATA_SHARDS), shardBytes, targetShard.getFileName());
-        }
-        System.out.printf("  Encoding completed in %d ms (%,.1f MB/s)\n",
-                encodeMs, (originalSize / (1024.0 * 1024.0)) / (encodeMs / 1000.0));
-
-        // 3. Kill exactly M nodes — the most RS(K,M) can survive.
-        //    Spread across data and parity shards, so this is not the easy case.
-        System.out.printf("%n--- 3. Scenario A: Failure of %d Nodes (the limit RS(%d,%d) tolerates) ---%n",
-                PARITY_SHARDS, DATA_SHARDS, PARITY_SHARDS);
-
-        List<Path> availableShardsScenarioA = new ArrayList<>(storedShardPaths);
-        List<Integer> killedA = spreadKills(PARITY_SHARDS);
-        for (int dead : killedA) {
-            availableShardsScenarioA.set(dead, null); // simulates drive failure / dead node
-            System.out.printf("  💥 Node %d (%s shard): KILLED (drive unreadable)%n",
-                    dead, dead < DATA_SHARDS ? "Data" : "Parity");
-        }
-        System.out.printf("  Surviving healthy nodes:     %d of %d (exact K=%d quorum met)%n",
-                TOTAL_SHARDS - PARITY_SHARDS, TOTAL_SHARDS, DATA_SHARDS);
-
-        Path reconstructedVideoA = tempClusterDir.resolve("reconstructed_scenario_a.mp4");
-        long decodeStart = System.currentTimeMillis();
-        try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(reconstructedVideoA))) {
-            ErasureCodec.decodeFilesToStream(
-                    availableShardsScenarioA,
-                    out,
-                    originalSize,
-                    DATA_SHARDS,
-                    PARITY_SHARDS,
-                    ErasureCodec.DEFAULT_BLOCK_SIZE
-            );
-        }
-        long decodeMs = System.currentTimeMillis() - decodeStart;
-
-        String reconstructedSha256A = computeSha256(reconstructedVideoA);
-        System.out.printf("  Reconstruction time: %d ms (%,.1f MB/s)\n",
-                decodeMs, (originalSize / (1024.0 * 1024.0)) / (Math.max(1, decodeMs) / 1000.0));
-        System.out.printf("  Reconstructed SHA:   %s\n", reconstructedSha256A);
-        System.out.printf("  Original SHA:        %s\n", originalSha256);
-
-        assertEquals(originalSha256, reconstructedSha256A,
-                "Reconstructed 62MB video must be 100% bit-exact with original!");
-        System.out.println("  ✅ Bit-for-bit identical verification succeeded!");
-
-        // 4. Kill one more than M — one shard past what the parity can rebuild.
-        System.out.printf("%n--- 4. Scenario B: Failure of %d Nodes (one past the M=%d parity limit) ---%n",
-                PARITY_SHARDS + 1, PARITY_SHARDS);
-
-        List<Path> availableShardsScenarioB = new ArrayList<>(storedShardPaths);
-        for (int dead = 0; dead <= PARITY_SHARDS; dead++) {
-            availableShardsScenarioB.set(dead, null);
-            System.out.printf("  💥 Node %d (%s shard): KILLED%n",
-                    dead, dead < DATA_SHARDS ? "Data" : "Parity");
-        }
-        System.out.printf("  Surviving healthy nodes:   %d of %d (BELOW K=%d quorum!)%n",
-                TOTAL_SHARDS - PARITY_SHARDS - 1, TOTAL_SHARDS, DATA_SHARDS);
-
-        Path failedReconstructedVideo = tempClusterDir.resolve("failed.mp4");
-        IOException thrown = assertThrows(IOException.class, () -> {
-            try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(failedReconstructedVideo))) {
-                ErasureCodec.decodeFilesToStream(
-                        availableShardsScenarioB,
-                        out,
-                        originalSize,
-                        DATA_SHARDS,
-                        PARITY_SHARDS,
-                        ErasureCodec.DEFAULT_BLOCK_SIZE
-                );
-            }
-        });
-
-        System.out.printf("  🛑 Read Quorum Rejected: \"%s\"\n", thrown.getMessage());
-        assertTrue(thrown.getMessage().contains("Quorum not met"), "Must fail with quorum error");
-
+    private static void printKeyTakeaway() {
         System.out.println("\n── key takeaway ──");
         System.out.printf("  Reed-Solomon RS(K,M) provides absolute mathematical durability:\n");
         System.out.printf("  - Any ≤ %d drive failures: 100%% byte-for-byte instant reconstruction.\n", PARITY_SHARDS);
